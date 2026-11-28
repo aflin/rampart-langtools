@@ -303,6 +303,14 @@ function runMediaTest() {
         var r = e.embedMediaToNumbers({text: "A colour swatch: <|image|>", image: red});
         return r.avgVec.length === 768 && dot(r.avgVec, vred) < 0.9999;
     });
+    /* a progressive JPEG that the stb_image in llama.cpp b12627+ rejects with "bad
+     * huffman code" unless our vendored patch is applied (llama.cpp #32842) */
+    testFeature("progressive JPEG decodes", function() {
+        var f = process.scriptPath + "/test_images/progressive/beach_horses_progressive.jpg";
+        if (!stat(f)) return true;      /* installed without test images */
+        var v = e.embedMediaToNumbers({image: f}).avgVec;
+        return v.length === 768 && Math.abs(dot(v, v) - 1) < 1e-3;
+    });
     testFeature("Fp32Buf / Fp16Buf sizes", function() {
         return e.embedMediaToFp32Buf({image: red}).avgVec.byteLength === 3072 &&
                e.embedMediaToFp16Buf({image: red}).avgVec.byteLength === 1536;

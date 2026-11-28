@@ -1,6 +1,6 @@
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
-@@ -2344,6 +2344,18 @@
+@@ -2410,6 +2410,18 @@
                                                                options:MTLResourceStorageModeShared
                                                            deallocator:nil];
  
@@ -19,7 +19,7 @@
          GGML_ASSERT(buf_src);
  
          // dst
-@@ -2403,6 +2415,34 @@
+@@ -2469,6 +2481,34 @@
                                                                options:MTLResourceStorageModeShared
                                                            deallocator:nil];
  

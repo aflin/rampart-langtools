@@ -2,3 +2,8 @@ Test images for clip-test.js -- Public Domain, from https://free-images.com/
 Used to verify rampart-clip cross-modal (text<->image) retrieval:
 a text query for horses should rank the horse images above the flowers, and
 vice-versa.  Small (~256px) on purpose; CLIP resizes to its input anyway.
+
+progressive/beach_horses_progressive.jpg: horses/beach_horses.jpg re-encoded as a
+progressive JPEG (quality 50, 4:4:4).  llama.cpp's stb_image v2.32 rejects it ("bad
+huffman code", llama.cpp #32842) without extern/patches/stb-progressive-jpeg.patch;
+llamacpp-test.js checks that it embeds.

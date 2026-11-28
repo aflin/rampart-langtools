@@ -4,11 +4,45 @@
 
 | | |
 |---|---|
-| **Upstream tag** | `b11798` |
-| **Upstream commit** | (tag b11798; extracted via `git archive` from a local clone) |
-| **Tag date** | 2026-10-21 |
-| **ggml version** | 0.27.0 |
+| **Upstream tag** | `b12826` |
+| **Upstream commit** | `8e23278c7` (tag b12826; extracted via `git archive` from a local clone) |
+| **Tag date** | 2026-11-27 |
+| **ggml version** | 1.1.1 |
 | **Source** | https://github.com/ggml-org/llama.cpp |
+
+### b11798 -> b12826 (2026-11-28): three new local patches, one cmake line
+
+`rampart-llamacpp.c`, `rampart-langtools.c`, the gen shim and `clip_shim.cpp` compiled
+**unchanged**. New deprecation warnings only (`llama_batch_init`/`llama_batch_free` ->
+`llama_batch_ext_*`, `llama_decode` -> `llama_process`); the old calls still work.
+
+- **Link cuBLASLt.** ggml-cuda now calls cuBLASLt directly (FP8 matmul): `libcublasLt.so`
+  added to the GPU `LIB_FILES` in `CMakeLists.txt`.
+- **mtmd was split up**: `clip.cpp` -> `mtmd-model.cpp` etc. The NULL-weight-buffer patch
+  moved with it (`mtmd-clip-alloc.patch` -> `mtmd-model-alloc.patch`).
+- **New: `mtmd-no-threadpool.patch`.** mtmd now keeps a persistent CPU threadpool; its
+  workers don't survive `fork()`, so a forked CPU child using an inherited projector spun
+  forever in `ggml_barrier`. The patch keeps no pool (ggml makes one per graph, as before).
+- **New: `stb-progressive-jpeg.patch`.** Upstream's stb_image v2.32 (llama.cpp #32305)
+  rejects some valid progressive JPEGs with "bad huffman code" (llama.cpp #32842, open):
+  7 of 864 generated test files failed. The patch restores v2.30's always-decode in the
+  progressive loop; all 864 decode, pixel-identical to v2.30. Regression test:
+  `test_images/progressive/beach_horses_progressive.jpg` in `llamacpp-test.js`.
+- **New: `ggml-metal-norm-fusion-order.patch`.** Upstream a83d68b56 (#32300) let Metal fuse
+  `mul(w, norm(x))` as well as `mul(norm(x), w)`. CLIP's LayerNorm is
+  `mul(repeat(w), norm(x))`; with the repeat a graph node the allocator can put the MUL's
+  output in its buffer, and the fused kernel overwrites the weights it reads: **NaN CLIP
+  image vectors (and wrong text vectors) on Metal**. `test-backend-ops` passes (it doesn't
+  alias), `GGML_METAL_FUSION_DISABLE=1` fixes it, reverting a83d68b56 fixes it. The patch
+  is that revert.
+- **Numerics:** perplexity unchanged (5 models, within +/-0.1%; GLM-4.7-Flash 1.2% better).
+  Text vectors cos >= 0.988 vs b11798, reranker scores move up to 0.017 (order can change),
+  so stored vectors should be re-embedded; CPU text embedding 3-12% faster on firefly.
+- **Tested** on firefly (cpu, cpu_2_28, cu11, cu11_2_28, cu12, cu13 on each/both/no GPU,
+  umbrellas, valgrind), moe (GB10 cu13, arm64), en (Metal), Intel macOS VM, FreeBSD, Pi
+  arm8a/arm6: suites 56/56 + clip 27/27 everywhere; fork/thread/handoff battery unchanged.
+- **Still open (not new):** a forked child on macOS can crash compiling a Metal pipeline
+  even when the parent never used the GPU; b11798 does it too (3 of 4 runs on en).
 
 ### b11479 -> b11798 (2026-10-21): chat API refactor; prompt-injection guard; big embedding speedup
 
@@ -267,16 +301,20 @@ We keep llama.cpp as close to upstream as possible — **almost all** customizat
 - `rampart-llamacpp.c` (the module: API usage + runtime env workarounds)
 
 But we **do** carry a small set of **source patches inside `extern/llama.cpp`** — the
-older-macOS Metal fixes, a no-Metal-device fix and one mtmd allocation fix below. They change code paths we
+older-macOS Metal fixes, a no-Metal-device fix, a Metal fusion revert, two mtmd fixes
+and an stb_image fix below. They change code paths we
 cannot reach from outside the vendored tree. **These MUST be reapplied after re-vendoring.**
 
 ### Vendored patches — now kept as files in `extern/patches/`
 
 ```
-extern/patches/ggml-metal-context.patch    ggml_metal_get_tensor_async
-extern/patches/ggml-metal-device.patch     ggml_metal_buffer_{set,get}_tensor  (2 hunks)
-extern/patches/ggml-metal-no-device.patch  ggml_backend_metal_reg: register no device when there is none
-extern/patches/mtmd-clip-alloc.patch       clip_model_loader::load_tensors: NULL weight buffer
+extern/patches/ggml-metal-context.patch           ggml_metal_get_tensor_async
+extern/patches/ggml-metal-device.patch            ggml_metal_buffer_{set,get}_tensor  (2 hunks)
+extern/patches/ggml-metal-no-device.patch         ggml_backend_metal_reg: register no device when there is none
+extern/patches/ggml-metal-norm-fusion-order.patch revert a83d68b56: fuse NORM+MUL/ADD only with the norm as src0
+extern/patches/mtmd-model-alloc.patch             mtmd model load_tensors: NULL weight buffer
+extern/patches/mtmd-no-threadpool.patch           mtmd subcontext: no persistent CPU threadpool (fork)
+extern/patches/stb-progressive-jpeg.patch         stb_image: decode every progressive block (#32842)
 ```
 
 **ggml-metal-no-device.patch:** every macOS build compiles Metal in (also Intel, where
@@ -287,11 +325,11 @@ work after a fork was refused. The patch registers none, so those hosts are plai
 acts only when there is no device; it runs when ggml first creates the device (not at
 `require()`, which must stay fork-safe) and covers rampart-llamacpp and rampart-clip.
 
-**mtmd-clip-alloc.patch** (added with b11798): when the projector's weight buffer can't be
+**mtmd-model-alloc.patch** (added with b11798 as mtmd-clip-alloc.patch): when the projector's weight buffer can't be
 allocated, upstream hands the NULL to `ggml_backend_buffer_set_usage()`, whose
 `GGML_ASSERT` aborts the process. Found on the 32-bit Pi, where embeddinggemma-2's F16
 projector (~1 GB) doesn't fit in the address space; a GPU too full for the projector takes
-the same path. The patch throws instead, which `clip_init()` already catches, so
+the same path. The patch throws instead, which `mtmd_init_from_file()` catches, so
 `mtmd_init_from_file()` returns NULL and `initEmbed({mmproj})` throws a JS error.
 
 The three context/device hunks are the same fix: on macOS 11, `newBufferWithBytesNoCopy` returns nil for
@@ -307,8 +345,9 @@ The Metal ones:
 ```sh
 cd extern/llama.cpp
 for p in ../patches/*.patch; do patch -p1 --no-backup-if-mismatch < "$p"; done
-grep -rn "rampart-langtools:" ggml/src/ggml-metal/    # expect 4 hits
-grep -rn "rampart-langtools:" tools/mtmd/             # expect 1 hit
+grep -rn "rampart-langtools:" ggml/src/ggml-metal/    # expect 5 hits
+grep -rn "rampart-langtools:" tools/mtmd/             # expect 2 hits
+grep -rn "rampart-langtools:" vendor/stb/             # expect 1 hit
 ```
 
 **Both the patched tree and the patch files are committed. That is not redundant.** The
@@ -323,16 +362,18 @@ committed tree with zero offsets:
 
 ```sh
 P=/path/to/pristine-clone-of-current-tag
-for f in ggml/src/ggml-metal/ggml-metal-context.m ggml/src/ggml-metal/ggml-metal-device.m; do
-    diff -u "$P/$f" "extern/llama.cpp/$f" \
-      | sed -e "1s|^--- .*|--- a/$f|" -e "2s|^+++ .*|+++ b/$f|" > "extern/patches/$(basename $f .m).patch"
-done
-f=ggml/src/ggml-metal/ggml-metal.cpp
-diff -u "$P/$f" "extern/llama.cpp/$f" \
-  | sed -e "1s|^--- .*|--- a/$f|" -e "2s|^+++ .*|+++ b/$f|" > extern/patches/ggml-metal-no-device.patch
-f=tools/mtmd/clip.cpp
-diff -u "$P/$f" "extern/llama.cpp/$f" \
-  | sed -e "1s|^--- .*|--- a/$f|" -e "2s|^+++ .*|+++ b/$f|" > extern/patches/mtmd-clip-alloc.patch
+mk() {  # patch-name file...
+    out=extern/patches/$1.patch; shift; : > $out
+    for f in "$@"; do diff -u "$P/$f" "extern/llama.cpp/$f" \
+        | sed -e "1s|^--- .*|--- a/$f|" -e "2s|^+++ .*|+++ b/$f|" >> $out; done
+}
+mk ggml-metal-context           ggml/src/ggml-metal/ggml-metal-context.m
+mk ggml-metal-device            ggml/src/ggml-metal/ggml-metal-device.m
+mk ggml-metal-no-device         ggml/src/ggml-metal/ggml-metal.cpp
+mk ggml-metal-norm-fusion-order ggml/src/ggml-metal/ggml-metal-fusion.cpp ggml/src/ggml-metal/ggml-metal-ops.cpp
+mk mtmd-model-alloc             tools/mtmd/mtmd-model.cpp
+mk mtmd-no-threadpool           tools/mtmd/mtmd-subcontext.cpp
+mk stb-progressive-jpeg         vendor/stb/stb_image.h
 ```
 
 Then round-trip them — this proves the patch set fully reproduces the vendored tree:
@@ -340,8 +381,7 @@ Then round-trip them — this proves the patch set fully reproduces the vendored
 ```sh
 rm -rf /tmp/rt && cp -a "$P" /tmp/rt && rm -rf /tmp/rt/.git
 cd /tmp/rt && for p in .../extern/patches/*.patch; do patch -p1 < "$p"; done
-diff -rq /tmp/rt/ggml/src/ggml-metal .../extern/llama.cpp/ggml/src/ggml-metal   # must be silent
-cmp /tmp/rt/tools/mtmd/clip.cpp .../extern/llama.cpp/tools/mtmd/clip.cpp        # must be silent
+diff -rq /tmp/rt .../extern/llama.cpp     # must be silent
 ```
 
 They are deliberately kept as **files, not in-tree edits you have to go find**. Across
@@ -356,7 +396,9 @@ Hunk #2 succeeded at 1932 (offset 157 lines).
 ```
 
 If upstream ever fixes the `newBufferWithBytesNoCopy`-nil behavior, delete the Metal patch
-files; likewise mtmd-clip-alloc.patch once clip.cpp checks that buffer. Better still: upstream them (cf. #16266) and the burden goes to zero.
+files; likewise mtmd-model-alloc.patch once mtmd checks that buffer, stb-progressive-jpeg.patch
+once #32842 is fixed, and ggml-metal-norm-fusion-order.patch once upstream stops fusing into
+an aliased weight. Better still: upstream them (cf. #16266) and the burden goes to zero.
 
 ### Verify the version / find our patches
 
@@ -442,7 +484,7 @@ surface small is what makes upgrades cheap — resist widening it.**
       `{COMMON_GRAMMAR_TYPE_TOOL_CALLS, str}`.
 2. Pick the tag; record tag + commit + ggml version in the table above.
 3. Replace the contents of `extern/llama.cpp` wholesale with that tag's tree (drop its
-   `.git`), then **reapply `extern/patches/ggml-metal-*.patch`**.
+   `.git`), then **reapply every `extern/patches/*.patch`**.
 4. Clean-build (`rm -rf build && cmake .. && make`) and work through the
    integration points below.
 5. Run the gate: `pu_test/pu_gate.sh` + `rampart llamacpp-test.js` (embed/gen) and

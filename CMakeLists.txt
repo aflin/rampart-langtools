@@ -465,6 +465,7 @@ else()
       libgfortran.so.5
       libcudart.so
       libcublas.so
+      libcublasLt.so      # ggml-cuda calls cuBLASLt directly since b12627 (FP8 matmul)
       libcuda.so
     )
   else()
