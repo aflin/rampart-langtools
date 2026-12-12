@@ -228,6 +228,17 @@ function runTokenizerTest(minilm, e5) {
     else testFeature("spTokenizer encodes", function() {
         return onnx.spTokenizer(modelDir(e5)).encodeIds("hello world").length >= 2;
     });
+
+    /* A character above U+FFFF made in JS (an escape, JSON.parse, fromCharCode)
+       is CESU-8 inside duktape; the same character read from a file or socket is
+       4-byte UTF-8.  Both forms must tokenize alike (the CESU-8 form used to
+       throw "tokenization failed"). */
+    if (e5) testFeature("spTokenizer: JS-made astral char == its UTF-8 bytes", function() {
+        var t = onnx.spTokenizer(modelDir(e5));
+        var u8 = "a " + bufferToString(dehexify("f09f9880")) + " b";
+        var ids = t.encodeIds("a \ud83d\ude00 b");
+        return ids.length > 2 && JSON.stringify(ids) === JSON.stringify(t.encodeIds(u8));
+    });
 }
 
 /* ================================================================

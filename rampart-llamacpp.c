@@ -35,6 +35,8 @@
 
 #endif
 
+#include "rp-utf8.h"            /* lt_utf8: CESU-8 from JS strings -> UTF-8 (outside the guard:
+                                   the umbrella build skips the block above) */
 #include <stdarg.h>
 #include <dlfcn.h>              /* rampart-clip's fork flag: see lt_gpu_forked */
 
@@ -497,7 +499,7 @@ static const char **lg_build_stops(duk_context *ctx, duk_idx_t obj_idx, size_t *
     for (duk_size_t i = 0; i < len; i++) {
         duk_get_prop_index(ctx, -1, (duk_uarridx_t)i);
         if (duk_is_string(ctx, -1)) {
-            char *d = strdup(duk_get_string(ctx, -1));
+            char *d = strdup(lt_utf8(ctx, -1, NULL));
             if (d) stops[k++] = d;
         }
         duk_pop(ctx);
@@ -530,13 +532,15 @@ static void lg_build_request(duk_context *ctx, duk_idx_t obj_idx, lgen_request *
     req->add_assistant = 1;
 
     if (duk_get_prop_string(ctx, obj_idx, "prompt")) {
-        req->prompt = REQUIRE_STRING(ctx, -1, "prompt must be a string"); // leave on stack
+        REQUIRE_STRING(ctx, -1, "prompt must be a string");
+        req->prompt = lt_utf8(ctx, -1, NULL); // leave on stack
     } else {
         duk_pop(ctx);
         if (duk_get_prop_string(ctx, obj_idx, "messages")) {
             if (!duk_is_array(ctx, -1)) RP_THROW(ctx, "messages must be an Array");
             duk_dup(ctx, -1);
-            req->messages_json = duk_json_encode(ctx, -1); // leave encoded string on stack
+            duk_json_encode(ctx, -1);
+            req->messages_json = lt_utf8(ctx, -1, NULL); // leave encoded string on stack
         } else {
             duk_pop(ctx);
             RP_THROW(ctx, "predict requires 'prompt' or 'messages'");
@@ -574,7 +578,8 @@ static void lg_build_request(duk_context *ctx, duk_idx_t obj_idx, lgen_request *
                into it and duktape frees the value as soon as it is popped (the
                same reason `messages` is left there).  Drop the array underneath
                instead, so the string survives until duk_set_top after submit. */
-            req->tools_json = duk_json_encode(ctx, -1);
+            duk_json_encode(ctx, -1);
+            req->tools_json = lt_utf8(ctx, -1, NULL);
             duk_remove(ctx, -2);
         } else {
             duk_pop(ctx);   /* empty tools array == no tools */
@@ -1523,7 +1528,12 @@ static const char *BATCHGEN_SCRIPT =
    clock only runs while nothing is being reported. */
 "  var stallsec = (opts && Number(opts.loadStallSeconds) > 0)\n"
 "               ? Number(opts.loadStallSeconds) : 120;\n"
-"  var owner = new thread();\n"
+/* unref: the owner only waits on rampart.event listeners.  With a rampart
+   that knows the option, those listeners do not keep the process running
+   once nothing is left that could trigger them, so a script that ends
+   without gen.destroy() still exits.  An older rampart ignores the option
+   and behaves as before (destroy() is then required). */
+"  var owner = new thread({unref: true});\n"
 "  owner.exec(function(a){\n"
 /* A load that fails here must reach the CALLER.  Without this the owner
    dies before publishing `ready_', and initGen blocks for the full
@@ -2764,7 +2774,7 @@ static duk_ret_t embed_text_to_(duk_context *ctx, int pack)
 
     REQUIRE_STRING(ctx, 0, "rampart-llama-cpp:embedTextToBuf - argument must be a String");
     duk_size_t tlen = 0;
-    const char *text = duk_get_lstring(ctx, 0, &tlen);   /* NUL-safe length */
+    const char *text = lt_utf8(ctx, 0, &tlen);           /* NUL-safe length */
 
     int vec_dim = 0, split = 0, minTok = 0, packPara = 0, sentSpl = 0, maxBatch = 1, maxBTok = 0;
     struct llama_model *lmodel = NULL;
@@ -2804,7 +2814,7 @@ static duk_ret_t embed_text_to_(duk_context *ctx, int pack)
         for (i = 0; i < k; i++) {
             duk_get_prop_index(ctx, arr, (duk_uarridx_t)i);
             duk_size_t slen = 0;
-            const char *s = duk_is_string(ctx, -1) ? duk_get_lstring(ctx, -1, &slen) : NULL;
+            const char *s = duk_is_string(ctx, -1) ? lt_utf8(ctx, -1, &slen) : NULL;
             if (!s || !slen) {
                 free(all); free(ntok);
                 RP_THROW(ctx, "rampart-llama-cpp:embedTextToBuf - split chunk %lu is not a non-empty String",
@@ -2953,7 +2963,7 @@ static duk_ret_t embed_texts_to_numbers(duk_context *ctx)
     for (duk_uarridx_t i = 0; i < n; i++) {
         duk_get_prop_index(ctx, 0, i);
         duk_size_t tlen = 0;
-        const char *text = duk_get_lstring(ctx, -1, &tlen);
+        const char *text = lt_utf8(ctx, -1, &tlen);
         if (!text)
             RP_THROW(ctx, "rampart-llama-cpp:embedTextsToNumbers - texts[%lu] is not a String",
                      (unsigned long)i);
@@ -3267,7 +3277,7 @@ static duk_ret_t embed_media_to_(duk_context *ctx, int pack)
     if (duk_get_prop_string(ctx, 0, "text") && !duk_is_undefined(ctx, -1) && !duk_is_null(ctx, -1)) {
         if (!duk_is_string(ctx, -1))
             RP_THROW(ctx, "rampart-llama-cpp:%s - text must be a String", what);
-        text = duk_get_string(ctx, -1);
+        text = lt_utf8(ctx, -1, NULL);
     }
     /* (left on the stack: keeps text alive) */
 
@@ -4574,10 +4584,11 @@ static duk_ret_t rerank_text(duk_context *ctx)
     duk_pop(ctx); // pop 'this'
 
     // Get query and text arguments
-    const char *query = REQUIRE_STRING(ctx, 0, "rerank: argument 1 (query) must be a String");
+    REQUIRE_STRING(ctx, 0, "rerank: argument 1 (query) must be a String");
+    const char *query = lt_utf8(ctx, 0, NULL);
     if( duk_is_string(ctx, 1) )
     {
-        double score = (double)rerank_one(ctx, lctx, lmodel, vocab, toks, query, duk_get_string(ctx, 1));
+        double score = (double)rerank_one(ctx, lctx, lmodel, vocab, toks, query, lt_utf8(ctx, 1, NULL));
         if (sigmoid) score = 1.0 / (1.0 + exp(-score));
         duk_push_number(ctx, score);
         return 1;
@@ -4600,7 +4611,7 @@ static duk_ret_t rerank_text(duk_context *ctx)
     for(;i<len;i++)
     {
         duk_get_prop_index(ctx, 1, i);
-        text = duk_get_string(ctx, -1);   /* no throw while holding scores[] */
+        text = lt_utf8(ctx, -1, NULL);    /* throws on out-of-memory only */
         if (!text) {
             duk_pop(ctx);
             free(scores);

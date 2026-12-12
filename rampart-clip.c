@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include "rampart.h"
+#include "rp-utf8.h"       /* lt_utf8: CESU-8 from JS strings -> UTF-8 */
 #include "clip_shim.h"
 #if defined(_WIN32) && defined(LT_ENABLE_GPU)
 /* native-Windows GPU flavor: the CLIP shim lives in the engine DLL, which calls
@@ -195,7 +196,8 @@ static duk_ret_t embed_text_to_(duk_context *ctx, int pack) {
     clip_errmsg_clear(ctx);
     clip_handle *h = get_handle(ctx);
     if (duk_is_buffer_data(ctx, 0)) duk_buffer_to_string(ctx, 0);
-    const char *text = REQUIRE_STRING(ctx, 0, "rampart-clip: embedText*() argument must be a String");
+    REQUIRE_STRING(ctx, 0, "rampart-clip: embedText*() argument must be a String");
+    const char *text = lt_utf8(ctx, 0, NULL);
     int dim = get_dim(ctx);
     float *vec = (float *) duk_alloc(ctx, (duk_size_t) dim * sizeof(float));
     if (!vec) RP_THROW(ctx, "rampart-clip: out of memory");

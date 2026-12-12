@@ -146,6 +146,16 @@ function runEmbedTest() {
         }
         return anyNonZero;
     });
+    /* A character above U+FFFF made in JS is CESU-8 inside duktape, 4-byte UTF-8
+       when read from a file or socket: one text, so one vector (it used to be
+       two, cosine near 0.85). */
+    testFeature("JS-made astral char embeds like its UTF-8 bytes", function() {
+        var a = emb.embedTextToNumbers("I love this \ud83d\ude00 so much").avgVec;
+        var b = emb.embedTextToNumbers("I love this " + bufferToString(dehexify("f09f9880")) + " so much").avgVec;
+        var dot = 0, na = 0, nb = 0;
+        for (var i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+        return dot / Math.sqrt(na * nb) > 0.9999;
+    });
     testFeature("different texts produce different vectors", function() {
         var a = emb.embedTextToNumbers("cats and dogs").avgVec;
         var b = emb.embedTextToNumbers("quantum chromodynamics").avgVec;

@@ -30,6 +30,7 @@
 #include <sys/stat.h>   /* stat: directory self-config for rp_onnx_embed_* */
 #include <dirent.h>     /* opendir/readdir: find vocab.txt / *.onnx in a model dir */
 #include "rampart.h"
+#include "rp-utf8.h"       /* lt_utf8: CESU-8 from JS strings -> UTF-8 */
 #include "onnx_shim.h"     /* native tokenizers (onnx_wp / onnx_sp) + session API */
 #include "rp-chunker.h"    /* structure-aware text chunking (shared source) */
 #include "rp-embed-cache.h"/* content-keyed doc-result LRU (shared source) */
@@ -2124,7 +2125,8 @@ static void push_ids_array(duk_context *ctx, const int64_t *ids, size_t n) {
 }
 
 static duk_ret_t wp_encode_ids(duk_context *ctx) {
-    const char *text = duk_to_string(ctx, 0);
+    duk_to_string(ctx, 0);
+    const char *text = lt_utf8(ctx, 0, NULL);
     duk_push_this(ctx);
     duk_get_prop_string(ctx, -1, ONNX_WP_PTR);
     onnx_wp_tokenizer *t = (onnx_wp_tokenizer *)duk_get_pointer(ctx, -1);
@@ -2177,7 +2179,8 @@ static duk_ret_t onnx_wordpiece_js(duk_context *ctx) {
 }
 
 static duk_ret_t sp_encode_ids(duk_context *ctx) {
-    const char *text = duk_to_string(ctx, 0);
+    duk_to_string(ctx, 0);
+    const char *text = lt_utf8(ctx, 0, NULL);
     duk_push_this(ctx);
     duk_get_prop_string(ctx, -1, ONNX_SP_PTR);
     onnx_sp_tokenizer *t = (onnx_sp_tokenizer *)duk_get_pointer(ctx, -1);
@@ -2348,9 +2351,10 @@ static duk_ret_t onnx_embed_doc_js(duk_context *ctx)
 {
     onnx_session *sess = embed_get_session(ctx, 0);
     duk_size_t tlen = 0;
-    const char *text = duk_require_lstring(ctx, 3, &tlen);
+    (void)duk_require_lstring(ctx, 3, &tlen);
+    const char *text = lt_utf8(ctx, 3, &tlen);
     int pack = duk_get_int(ctx, 4);
-    const char *prefix = duk_is_string(ctx, 5) ? duk_get_string(ctx, 5) : NULL;
+    const char *prefix = duk_is_string(ctx, 5) ? lt_utf8(ctx, 5, NULL) : NULL;
 
     /* empty text: same { vecs: [] } shape as rampart-llamacpp's embedTextTo* */
     if (tlen == 0) {
@@ -2448,7 +2452,7 @@ static duk_ret_t onnx_embed_batch_js(duk_context *ctx)
         RP_THROW(ctx, "embed: texts must be an Array");
     int pack = duk_get_int(ctx, 4);
     int full = duk_get_boolean_default(ctx, 5, 0);
-    const char *pfx = duk_is_string(ctx, 6) ? duk_get_string(ctx, 6) : NULL;
+    const char *pfx = duk_is_string(ctx, 6) ? lt_utf8(ctx, 6, NULL) : NULL;
 
     onnx_seqrun cf;
     int64_t bos, eos, off;
@@ -2493,7 +2497,7 @@ static duk_ret_t onnx_embed_batch_js(duk_context *ctx)
             duk_swap_top(ctx, -2);
             duk_concat(ctx, 2);
         }
-        const char *t = duk_get_string(ctx, -1);
+        const char *t = lt_utf8(ctx, -1, NULL);
         size_t nid = 0;
         int64_t *ids = tokobj_encode_ids(ctx, 1, t, &nid);
         duk_pop(ctx);
@@ -2589,7 +2593,7 @@ static duk_ret_t onnx_embed_batch_js(duk_context *ctx)
             /* oversized: doc-core run, take the combined vector */
             duk_get_prop_index(ctx, 3, (duk_uarridx_t)i2);
             duk_size_t slen2 = 0;
-            const char *s2 = duk_get_lstring(ctx, -1, &slen2);
+            const char *s2 = lt_utf8(ctx, -1, &slen2);
             onnx_docres R;
             int d2 = onnx_embed_doc_run(&cf, &E, s2, (size_t)slen2, NULL, 0,
                                         bos, eos, off, win,
@@ -2688,7 +2692,8 @@ static duk_ret_t onnx_embed_batch_js(duk_context *ctx)
 static duk_ret_t onnx_rerank_js(duk_context *ctx)
 {
     onnx_session *sess = embed_get_session(ctx, 0);
-    const char *query = duk_require_string(ctx, 3);
+    (void)duk_require_string(ctx, 3);
+    const char *query = lt_utf8(ctx, 3, NULL);
     if (!duk_is_array(ctx, 4))
         RP_THROW(ctx, "rerank: docs must be an Array");
 
@@ -2725,7 +2730,7 @@ static duk_ret_t onnx_rerank_js(duk_context *ctx)
     size_t fixed = (bos >= 0 ? 1 : 0) + nq + (eos >= 0 ? (bert ? 1 : 2) : 0);
     for (size_t i = 0; i < n; i++) {
         duk_get_prop_index(ctx, 4, (duk_uarridx_t)i);
-        const char *dtxt = duk_get_string(ctx, -1);   /* no throw: we hold seqs[] */
+        const char *dtxt = lt_utf8(ctx, -1, NULL);    /* throws on out-of-memory only */
         if (!dtxt) {
             duk_pop(ctx);
             free(qids); free(seg1); onnx_free_seqs(seqs, lens, i);

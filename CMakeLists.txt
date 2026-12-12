@@ -567,9 +567,16 @@ else()
   # symbols already bind to the library they were linked against.  (The shipped
   # "oven"/manylinux builds happen to match rampart's old toolchain and so dodge
   # this, but a plain native `cmake .. && make` must not.)
+  # rampart-langtools and rampart-llamacpp both carry llama.cpp, and rampart
+  # dlopens modules RTLD_GLOBAL.  With -Bsymbolic-functions alone their DATA
+  # symbols still interpose: a script that loads both gets ONE copy of each
+  # llama.cpp global object, constructed twice and destroyed twice (once when
+  # rampart closes the first module, again at exit) -> "double free or
+  # corruption" as the process ends.  Plain -Bsymbolic binds data as well as
+  # functions, so each module keeps its own globals.
   target_link_options(rampart-langtools PRIVATE
     "-Wl,-soname,@rpath/rampart-langtools${LT_NAME_SUFFIX}.so"
-    "-Wl,-Bsymbolic-functions"
+    "-Wl,-Bsymbolic"
     "-Wl,--exclude-libs,libmtmd.a:libvendor-hash.a"   # as rampart-llamacpp, below
   )
 
@@ -577,7 +584,7 @@ else()
   # and rampart-clip exports its own clip_* API); the rest is exported as before.
   target_link_options(rampart-llamacpp PRIVATE
     "-Wl,-soname,@rpath/rampart-llamacpp${LT_NAME_SUFFIX}.so"
-    "-Wl,-Bsymbolic-functions"
+    "-Wl,-Bsymbolic"               # data too: see rampart-langtools above
     "-Wl,--exclude-libs,libmtmd.a:libvendor-hash.a"
   )
 

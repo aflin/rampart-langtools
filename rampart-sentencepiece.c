@@ -21,6 +21,9 @@
 
 #endif
 
+#include "rp-utf8.h"       /* lt_utf8: CESU-8 from JS strings -> UTF-8 (outside the guard:
+                              the umbrella build skips the block above) */
+
 /* *******************************************************
                 SENTENCEPIECE
    ******************************************************* */
@@ -147,7 +150,8 @@ static duk_ret_t sp_decode(duk_context *ctx)
 
 static duk_ret_t sp_encode(duk_context *ctx)
 {
-    const char *text = REQUIRE_STRING(ctx, 0, "sentencepiece.encode - argument must be a String (text to encode)");
+    REQUIRE_STRING(ctx, 0, "sentencepiece.encode - argument must be a String (text to encode)");
+    const char *text = lt_utf8(ctx, 0, NULL);
 
     int retArray = 1;
 
@@ -239,7 +243,8 @@ static duk_ret_t sp_free_(duk_context *ctx)
  * input_ids (e.g. rampart-onnx initEmbed). */
 static duk_ret_t sp_encode_ids(duk_context *ctx)
 {
-    const char *text = REQUIRE_STRING(ctx, 0, "sentencepiece.encodeIds - argument must be a String (text to encode)");
+    REQUIRE_STRING(ctx, 0, "sentencepiece.encodeIds - argument must be a String (text to encode)");
+    const char *text = lt_utf8(ctx, 0, NULL);
 
     const int32_t *ids = NULL;
     size_t n_ids = 0;
