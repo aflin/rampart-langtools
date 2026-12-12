@@ -27,6 +27,38 @@ trap 'rm -rf "$work"' EXIT
 tmp="$work/all.o"
 map="$work/map"
 
+# COFF (native Windows): the linker has no relocatable (`ld -r`) mode, so the tier's
+# objects cannot be merged first.  Rename each one with the SAME map instead -- built
+# from every external symbol the tier defines (COMDAT groups and cross-object
+# references key on those; static symbols cannot clash between tiers) -- and bundle
+# them as an archive: an output name ending in .a selects this.  Inputs are object
+# files (cmake passes ggml-cpu's objects, not its archive, whose member names repeat).
+case "$out" in
+*.a)
+    mkdir "$work/objs"
+    i=0
+    for f in "$@"; do
+        i=$((i+1))
+        cp "$f" "$work/objs/$i-$(basename "$f")"
+    done
+    ${NM:-nm} --defined-only --extern-only "$work"/objs/* | awk 'NF>=3 {print $NF}' | sort -u \
+      | grep -vE '^(ggml_backend_cpu_reg|ggml_backend_cpu_init|ggml_backend_score)$' \
+      | awk -v p="$tag" '{print $1" "p"__"$1}' > "$map"
+    cat >> "$map" <<MAP
+ggml_backend_cpu_reg ggml_backend_cpu_reg_$tag
+ggml_backend_cpu_init ggml_backend_cpu_init_$tag
+ggml_backend_score ggml_backend_score_$tag
+MAP
+    for o in "$work"/objs/*; do
+        ${OBJCOPY:-objcopy} --redefine-syms="$map" "$o" "$o.r"
+        mv -f "$o.r" "$o"
+    done
+    ${AR:-ar} rcs "$work/out.a" "$work"/objs/*
+    mv -f "$work/out.a" "$out"
+    exit 0
+    ;;
+esac
+
 ${LD:-ld} -r "$@" -o "$tmp"
 
 ${NM:-nm} --defined-only "$tmp" | awk '{print $NF}' | sort -u \

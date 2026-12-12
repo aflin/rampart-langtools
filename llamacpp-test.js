@@ -28,6 +28,7 @@ function loadModule() {
         sp + '/build-gpu/rampart-llamacpp',
         sp + '/build_gpu/rampart-llamacpp',
         sp + '/build_cpu/rampart-llamacpp',
+        sp + '/build-win/rampart-llamacpp',     /* native Windows build */
         sp + '/modules/rampart-llamacpp',
         'rampart-llamacpp'
     ];
@@ -327,6 +328,10 @@ function runMediaTest() {
      * (both a pre-fork handle and a new load), never hang */
     var gpu = !!llamacpp.embedDefaults().gpuInUse;
     var STEP_WAIT = 300;   /* seconds */
+    /* native Windows has no fork(): rampart.utils.fork() throws there */
+    if (/^Windows/.test(rampart.buildPlatform)) {
+        printf("- skipped: fork child (no fork() on native Windows)\n");
+    } else {
     /* 32-bit CPU: the child skips its own load.  It inherits the parent's model,
      * projector and context and can't free them (destroy() there frees only the
      * context the child made), and a second set doesn't fit in ~3GB of address space */
@@ -365,6 +370,7 @@ function runMediaTest() {
     testFeature("fork child: " + what, function() {
         return res === want || (printf("    child: %s\n", res || "HUNG"), false);
     });
+    }   /* not native Windows */
     /* the worker test runs AFTER the fork: a just-closed worker can still hold
      * rampart's thread lock while fork() already allows forking, and the child
      * would inherit it locked (see rampart/claude-work/fork-thread-lock-race.md) */

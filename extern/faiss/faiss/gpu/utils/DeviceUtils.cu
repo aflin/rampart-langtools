@@ -5,7 +5,15 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#if __has_include(<cuda_profiler_api.h>)
 #include <cuda_profiler_api.h>
+#else
+// rampart-langtools: the header is an optional part of a CUDA toolkit install
+// (absent from some Windows installs); the two functions are in cudart anyway
+#include <cuda_runtime_api.h>
+extern "C" cudaError_t CUDARTAPI cudaProfilerStart(void);
+extern "C" cudaError_t CUDARTAPI cudaProfilerStop(void);
+#endif
 #include <faiss/gpu/utils/DeviceUtils.h>
 #include <faiss/impl/FaissAssert.h>
 #include <faiss/gpu/utils/DeviceDefs.cuh>

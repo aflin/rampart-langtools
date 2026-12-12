@@ -24,10 +24,16 @@ rampart.globalize(rampart.utils);
 var CLIP_FROM = null;
 function loadModule() {
     var sp = process.scriptPath;
+    /* CLIPMOD: test a given module (e.g. a GPU flavor, .../rampart-clip_cu12),
+       as LTMOD does for llamacpp-test.js */
+    if (process.env.CLIPMOD) {
+        try { var m0 = require(process.env.CLIPMOD); CLIP_FROM = process.env.CLIPMOD; return m0; } catch(e) {}
+    }
     var tries = [
         sp + '/build/rampart-clip',      sp + '/build-cpu/rampart-clip',
         sp + '/build-gpu/rampart-clip',  sp + '/build_cpu/rampart-clip',
-        sp + '/build_gpu/rampart-clip',  sp + '/modules/rampart-clip',
+        sp + '/build_gpu/rampart-clip',  sp + '/build-win/rampart-clip',
+        sp + '/modules/rampart-clip',
         'rampart-clip'
     ];
     for (var i = 0; i < tries.length; i++) {

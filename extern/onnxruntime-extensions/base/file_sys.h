@@ -51,7 +51,9 @@ class path {
   std::ifstream open(ios_base::openmode mode = ios_base::in) const {
     // if Windows, need to convert the string to UTF-16
 #ifdef _WIN32
-    return std::ifstream(w_path_, mode);
+    // c_str(): a wstring constructor is an MSVC extension; libc++ (llvm-mingw)
+    // has only the const wchar_t* one, which MSVC has too
+    return std::ifstream(w_path_.c_str(), mode);
 #else
     return std::ifstream(path_, mode);
 #endif  // _WIN32

@@ -42,8 +42,13 @@
  * Keep the reference WEAK so a non-rampart host that dlopens this module just
  * for the rp_embed_* C API still loads and runs -- there lt_thr_ctx() below
  * returns NULL instead of faulting on the call. */
+#ifndef _WIN32
+/* (Windows: plain references.  The module links rampart.exe's import library,
+   and a weak reference does not pull its entry in -- it would stay NULL; nor
+   can a DLL importing from rampart.exe load into another program anyway.) */
 #pragma weak get_current_thread
 #pragma weak set_thread_fin_cb      /* same: rampart-thread.c's thread-exit hook */
+#endif
 
 /* ---- per-thread resources freed when their rampart thread exits -------------
  * A handle copied into a rampart thread builds that thread's own llama context
@@ -164,7 +169,14 @@ static int g_gpu_kind = 0;
 #if ( defined(LT_ENABLE_GPU) && !defined(__APPLE__) )
     #define HAVE_CUDA 1
 
+    #ifdef _WIN32
+    /* native Windows: this file is built with llvm-mingw, CUDA's headers need
+       MSVC -- the engine DLL answers the guard's few runtime calls
+       (cmake/windows/gpu-engine/lt_cuda_win.h) */
+    #include "lt_cuda_win.h"
+    #else
     #include <cuda_runtime.h>
+    #endif
     #include "ggml-backend.h"
 
     /* sm numbers this build has NATIVE SASS for, baked from CMAKE_CUDA_ARCHITECTURES
@@ -3038,9 +3050,29 @@ static int ll_embed_media(struct llama_context *lctx, struct llama_model *lmodel
 
     for (i = 0; i < n_items; i++) {
         const lt_media_in *m = &items[i];
+#ifdef _WIN32
+        /* mtmd opens a path itself, outside rampart's path handling ("/tmp" is
+           not mapped there): read the file here -- fopen is the compat layer's --
+           and decode the bytes, which is all mtmd's file loader does too */
+        struct mtmd_helper_bitmap_wrapper w;
+        memset(&w, 0, sizeof w);
+        if (m->path) {
+            FILE *mf = fopen(m->path, "rb");
+            unsigned char *fb = NULL;
+            long fl = -1;
+            if (mf && fseek(mf, 0, SEEK_END) == 0 && (fl = ftell(mf)) >= 0 &&
+                fseek(mf, 0, SEEK_SET) == 0 && (fb = (unsigned char *)malloc(fl ? (size_t)fl : 1)) &&
+                fread(fb, 1, (size_t)fl, mf) == (size_t)fl)
+                w = mtmd_helper_bitmap_init_from_buf(pj->mctx, fb, (size_t)fl, false, hopt);
+            if (mf) fclose(mf);
+            free(fb);
+        } else
+            w = mtmd_helper_bitmap_init_from_buf(pj->mctx, m->buf, m->len, false, hopt);
+#else
         struct mtmd_helper_bitmap_wrapper w = m->path
             ? mtmd_helper_bitmap_init_from_file(pj->mctx, m->path, false, hopt)
             : mtmd_helper_bitmap_init_from_buf (pj->mctx, m->buf, m->len, false, hopt);
+#endif
         if (w.video_ctx) mtmd_helper_video_free(w.video_ctx);
         if (!w.bitmap) {
             snprintf(err, errlen, "could not decode %s %d%s%s (unsupported format?)",
@@ -5069,6 +5101,12 @@ static duk_ret_t llamacpp_embed_defaults(duk_context *ctx)
     return 1;
 }
 
+#if defined(_WIN32) && HAVE_CUDA
+/* the native-Windows GPU engine (a separately built DLL, lt_engine.h) calls
+   back through hooks instead of linking to lt_warn() and rampart */
+static void lt_warn_str(const char *s) { lt_warn("%s", s); }
+#endif
+
 #ifdef LANGTOOLS_MAIN_INCLUDE
 static duk_ret_t open_llama(duk_context *ctx)
 #else
@@ -5077,6 +5115,16 @@ duk_ret_t duk_open_module(duk_context *ctx)
 {
     struct llog_cap *cap = NULL;
     static int isloaded = 0;
+
+#if defined(_WIN32) && HAVE_CUDA
+    {   /* the engine is delay-loaded: load it now, finding its CUDA runtime */
+        char eerr[512];
+        if (lt_engine_load(LT_ENGINE_DLL, LT_CUDA_MAJOR, eerr, sizeof eerr) != 0)
+            RP_THROW(ctx, "rampart-llamacpp: %s", eerr);
+    }
+    lt_engine_set_lt_warn(lt_warn_str);
+    lt_engine_set_thread_num(get_thread_num);
+#endif
 
     /* the return object */
     duk_push_object(ctx);

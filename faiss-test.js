@@ -26,6 +26,9 @@ rampart.globalize(rampart.utils);
    module in <rampart>/modules when installed.
    ---------------------------------------------------------------------------- */
 function loadFaiss() {
+    /* FAISSMOD: test a given module (e.g. a GPU flavor, .../rampart-faiss_cu12),
+       as LTMOD does for llamacpp-test.js */
+    if (process.env.FAISSMOD) { try { return require(process.env.FAISSMOD); } catch(e) {} }
     var tries = ['rampart-faiss', 'rampart-faiss_cuda', 'rampart-faiss_cpu'];
     for (var i = 0; i < tries.length; i++) {
         try { return require(tries[i]); } catch(e) {}

@@ -38,7 +38,9 @@
  * Keep the reference WEAK so a non-rampart host that dlopens this module just
  * for the rp_onnx_embed_* C API still loads and runs -- there the JSON-config
  * discovery is skipped (defaults apply) instead of faulting on the call. */
+#ifndef _WIN32   /* Windows: a plain reference -- see rampart-llamacpp.c */
 #pragma weak get_current_thread
+#endif
 
 /* ---- this.errMsg: warnings + non-fatal errors ------------------------------
  * Mirrors rampart-sql (rp_log_copy_to_errMsg there).  Warnings accumulate on

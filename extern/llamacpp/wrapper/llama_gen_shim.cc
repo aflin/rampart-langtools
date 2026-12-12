@@ -31,8 +31,14 @@
 #include <cstdio>
 #include <algorithm>
 #include <mutex>
+#ifdef _MSC_VER
+/* the native-Windows GPU engine builds this with MSVC (cmake/windows/gpu-engine) */
+#include <process.h>
+#define getpid _getpid
+#else
 #include <pthread.h>
 #include <unistd.h>
+#endif
 #if defined(__FreeBSD__)
 #include <sys/types.h>
 #include <sys/sysctl.h>   /* kern.smp.cores; see lgen_default_n_threads */

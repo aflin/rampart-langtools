@@ -74,6 +74,22 @@ endforeach()
 set(_lt_feats_src "${_lt_cpu_dir}/ggml-cpu/arch/x86/cpu-feats.cpp")
 set(LT_CPU_TIER_OBJECTS "")
 
+# Native Windows: namespace-tier.sh runs under Git for Windows' sh, and makes each
+# tier an archive of individually renamed objects (COFF has no `ld -r`; see the
+# script).  Elsewhere it runs directly and makes one merged object.
+set(_lt_tier_sh "")
+set(_lt_tier_ext ".o")
+set(_lt_tier_env "")
+if(WIN32)
+    find_program(LT_TIER_SH NAMES sh
+                 PATHS "C:/Program Files/Git/usr/bin" "C:/Program Files/Git/bin" REQUIRED)
+    set(_lt_tier_sh ${LT_TIER_SH})
+    set(_lt_tier_ext ".a")
+    # and its tools (mktemp, awk, sort, ...) on PATH
+    get_filename_component(_lt_tier_shdir ${LT_TIER_SH} DIRECTORY)
+    set(_lt_tier_env --modify "PATH=path_list_prepend:${_lt_tier_shdir}")
+endif()
+
 foreach(_tier ${LT_TIERS})
     # the tier's kernels, built with its instruction set
     add_library(lt-cpu-${_tier} OBJECT ${_lt_srcs_abs})
@@ -96,11 +112,11 @@ foreach(_tier ${LT_TIERS})
     target_compile_options(lt-cpu-${_tier}-feats PRIVATE -fno-lto -w)
     set_target_properties(lt-cpu-${_tier}-feats PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-    set(_tier_obj "${CMAKE_CURRENT_BINARY_DIR}/lt-cpu-tier-${_tier}.o")
+    set(_tier_obj "${CMAKE_CURRENT_BINARY_DIR}/lt-cpu-tier-${_tier}${_lt_tier_ext}")
     add_custom_command(OUTPUT ${_tier_obj}
-        COMMAND ${CMAKE_COMMAND} -E env
-                LD=${CMAKE_LINKER} NM=${CMAKE_NM} OBJCOPY=${CMAKE_OBJCOPY}
-                ${CMAKE_CURRENT_SOURCE_DIR}/cmake/namespace-tier.sh
+        COMMAND ${CMAKE_COMMAND} -E env ${_lt_tier_env}
+                LD=${CMAKE_LINKER} NM=${CMAKE_NM} OBJCOPY=${CMAKE_OBJCOPY} AR=${CMAKE_AR}
+                ${_lt_tier_sh} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/namespace-tier.sh
                 ${_tier} ${_tier_obj}
                 $<TARGET_OBJECTS:lt-cpu-${_tier}> $<TARGET_OBJECTS:lt-cpu-${_tier}-feats>
         # The target names give ordering only: an OBJECT library has no output file,
@@ -114,14 +130,22 @@ foreach(_tier ${LT_TIERS})
     list(APPEND LT_CPU_TIER_OBJECTS ${_tier_obj})
 endforeach()
 
-# the baseline tier IS ggml's own ggml-cpu (pinned to x86-64 in extern.cmake)
-set(_x64_obj "${CMAKE_CURRENT_BINARY_DIR}/lt-cpu-tier-x64.o")
+# the baseline tier IS ggml's own ggml-cpu (pinned to x86-64 in extern.cmake).
+# Windows: its objects, not the archive -- the per-object path cannot unpack an
+# archive whose member names repeat (ggml-cpu has two quants.c, ...).
+set(_x64_obj "${CMAKE_CURRENT_BINARY_DIR}/lt-cpu-tier-x64${_lt_tier_ext}")
+if(WIN32)
+    set(_x64_inputs $<TARGET_OBJECTS:ggml-cpu>)
+else()
+    set(_x64_inputs --whole-archive $<TARGET_FILE:ggml-cpu>)
+endif()
 add_custom_command(OUTPUT ${_x64_obj}
-    COMMAND ${CMAKE_COMMAND} -E env
-            LD=${CMAKE_LINKER} NM=${CMAKE_NM} OBJCOPY=${CMAKE_OBJCOPY}
-            ${CMAKE_CURRENT_SOURCE_DIR}/cmake/namespace-tier.sh
-            x64 ${_x64_obj} --whole-archive $<TARGET_FILE:ggml-cpu>
+    COMMAND ${CMAKE_COMMAND} -E env ${_lt_tier_env}
+            LD=${CMAKE_LINKER} NM=${CMAKE_NM} OBJCOPY=${CMAKE_OBJCOPY} AR=${CMAKE_AR}
+            ${_lt_tier_sh} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/namespace-tier.sh
+            x64 ${_x64_obj} ${_x64_inputs}
     DEPENDS ggml-cpu ${CMAKE_CURRENT_SOURCE_DIR}/cmake/namespace-tier.sh
+    COMMAND_EXPAND_LISTS
     COMMENT "namespacing ggml-cpu tier x64 (baseline)")
 list(APPEND LT_CPU_TIER_OBJECTS ${_x64_obj})
 

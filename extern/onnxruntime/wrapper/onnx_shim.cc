@@ -1,6 +1,7 @@
 /* onnx_shim.cc -- C ABI implementation over the ONNX Runtime C API.
- * See onnx_shim.h for the contract. POSIX only (char model paths); Windows
- * would need the ORTCHAR_T/wchar path, which rampart doesn't target.
+ * See onnx_shim.h for the contract.  Model paths are UTF-8 char strings; on
+ * native Windows, where ORTCHAR_T is wchar_t, they are converted with the
+ * compat layer's rpc_wide_path() (see shim_create_session).
  */
 #include "onnx_shim.h"
 
@@ -138,6 +139,7 @@ void onnx_log_clear(void) {
  * agnostic to the choice.  onnx_runtime_desc() reports what was picked.
  * ================================================================== */
 
+#ifndef _WIN32   /* the runtime ladder's helpers; on Windows see rp_pick_runtime */
 /* directory containing this module (.so), via dladdr on a local symbol */
 static int rp_module_dir(char *out, size_t n) {
     Dl_info di;
@@ -230,8 +232,18 @@ static const OrtApiBase *rp_try_runtime(const char *dir) {
     }
     return base;
 }
+#endif /* !_WIN32 */
 
 static const OrtApiBase *rp_pick_runtime(void) {
+#ifdef _WIN32
+    /* Native Windows: the module links Microsoft's onnxruntime.dll (installed
+     * beside it in modules/), CPU execution provider only.  The ladder below
+     * picks between Linux runtime dirs (libonnxruntime.so.1, libcuda.so.1) and
+     * does not apply. */
+    snprintf(g_runtime_desc, sizeof g_runtime_desc, "onnxruntime.dll %s (CPU)",
+             OrtGetApiBase()->GetVersionString());
+    return OrtGetApiBase();
+#else
     char moddir[PATH_MAX];
     int have_dir = rp_module_dir(moddir, sizeof moddir);
 
@@ -299,10 +311,27 @@ static const OrtApiBase *rp_pick_runtime(void) {
     /* 3) floor: the ORT statically linked into this module */
     snprintf(g_runtime_desc, sizeof g_runtime_desc, "built-in CPU");
     return OrtGetApiBase();
+#endif /* !_WIN32 */
 }
 
 const char *onnx_runtime_desc(void) {
     return g_runtime_desc;
+}
+
+/* CreateSession from a UTF-8 path.  ORT takes ORTCHAR_T paths: char elsewhere,
+ * wchar_t on Windows -- there the path is converted by rampart's compat layer,
+ * so it means what it means to rampart's own file functions ("/tmp" mapped). */
+static OrtStatus *shim_create_session(const OrtApi *o, const char *path,
+                                      OrtSessionOptions *opts, OrtSession **out) {
+#ifdef _WIN32
+    wchar_t *wpath = rpc_wide_path(path);
+    if (!wpath) return o->CreateStatus(ORT_INVALID_ARGUMENT, "invalid model path");
+    OrtStatus *st = o->CreateSession(g_env, wpath, opts, out);
+    free(wpath);
+    return st;
+#else
+    return o->CreateSession(g_env, path, opts, out);
+#endif
 }
 
 static void shim_init(void) {
@@ -669,7 +698,7 @@ onnx_session *onnx_session_create(const char *path, const onnx_session_opts *so,
     OrtSessionOptions *opts = make_opts(so, err, errlen);
     if (!opts) return nullptr;
     OrtSession *sess = nullptr;
-    OrtStatus *st = o->CreateSession(g_env, path, opts, &sess);
+    OrtStatus *st = shim_create_session(o, path, opts, &sess);
     if (st) { o->ReleaseSessionOptions(opts); fail_status(st, err, errlen); return nullptr; }
     onnx_session *s = wrap_session(sess, opts, err, errlen);
     if (s) record_source(s, path, nullptr, 0, so);
@@ -705,7 +734,7 @@ static int rebuild_session_locked(onnx_session *s, char *err, size_t errlen) {
     if (!opts) return -1;
     OrtSession *sess = nullptr;
     OrtStatus *st = s->model_path
-        ? o->CreateSession(g_env, s->model_path, opts, &sess)
+        ? shim_create_session(o, s->model_path, opts, &sess)
         : o->CreateSessionFromArray(g_env, s->model_data, s->model_len, opts, &sess);
     if (st) { o->ReleaseSessionOptions(opts); return fail_status(st, err, errlen); }
     o->ReleaseSessionOptions(s->opts);   /* options carry no threads -> safe */

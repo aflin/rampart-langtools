@@ -38,6 +38,17 @@ if(APPLE)
   # (and could reference newer-than-11.0 symbols).  LT_LIBOMP_A /
   # LT_LIBOMP_INCLUDE are set there.
 
+elseif(WIN32)
+  # native Windows (llvm-mingw) -- see cmake/windows.cmake
+  option(LT_ENABLE_GPU "Enable GPU acceleration" OFF)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/windows.cmake)
+  if(LT_ENABLE_GPU)
+    # a GPU flavor (cu12, cu13) is its own, smaller build: its CUDA engine is
+    # built with MSVC, the modules with llvm-mingw -- see cmake/windows/gpu.cmake
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/windows/gpu.cmake)
+    return()
+  endif()
+
 else()
   # LINUX
 
@@ -230,7 +241,9 @@ function(find_libraries_in_dirs OUT_LIST_VAR)
 endfunction()
 
 # The big one
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fPIC")
+if(NOT WIN32)   # PE code is not position-independent in that sense; clang rejects -fPIC there
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fPIC")
+endif()
 add_library(rampart-langtools SHARED
     faiss_detect.cpp
     rampart-langtools.c
@@ -431,6 +444,44 @@ if(APPLE)
     "-framework Foundation"
     "-framework Accelerate"
   )
+
+elseif(WIN32)
+
+  ############ Windows ##############
+  # faiss: OpenMP from llvm-mingw (clang's __kmpc_* -> libomp; libomp.dll is
+  # beside rampart.exe), BLAS/LAPACK from OpenBLAS's import library (see
+  # cmake/windows/openblas.cmake).  No CUDA, no system library search.
+  find_package(OpenMP REQUIRED)
+  list(APPEND LIBS       OpenMP::OpenMP_CXX ${BLAS_LIBRARIES})
+  list(APPEND FAISS_LIBS OpenMP::OpenMP_CXX ${BLAS_LIBRARIES})
+  # rampart-sentencepiece does not use the llama generation shim; an ELF .so
+  # may carry it with its llama references unresolved, a DLL may not
+  list(REMOVE_ITEM SP_LIBS llama_gen_shim_obj)
+  # ggml names its archives without the "lib" prefix under MinGW (ggml.a,
+  # ggml-base.a, ggml-cpu.a); the other llama.cpp archives keep it
+  foreach(_v LIBS LLAMA_LIBS)
+    string(REGEX REPLACE "ggml/src/lib(ggml[^/;]*\\.a)" "ggml/src/\\1" ${_v} "${${_v}}")
+  endforeach()
+
+  # faiss opens index files itself (fopen in impl/io.cpp ...): through the
+  # compat layer, as rampart-sql's faiss, so that paths mean what they mean
+  # to rampart -- UTF-8, and "/tmp" mapped -- and an index saved by save()
+  # is the file openIndexFromFile() finds.  read/write stay the C runtime's:
+  # faiss has members of those names (rp_compat_cxx.h).
+  if(RP_COMPAT_CXX)
+    target_include_directories(faiss PRIVATE ${RP_COMPAT_INC})
+    target_compile_options(faiss PRIVATE "SHELL:-include ${RP_COMPAT_CXX}" -DRP_CXX_NO_RW)
+  else()
+    message(WARNING "rampart's rp_compat_cxx.h not found: faiss index files bypass "
+                    "rampart's path handling (\"/tmp\" is not mapped)")
+  endif()
+
+  # rampart's import library and compat layer (cmake/windows.cmake); linked as
+  # C++ since each carries C++ objects (ggml, faiss, the shims)
+  foreach(_m rampart-langtools rampart-llamacpp rampart-faiss rampart-sentencepiece rampart-clip)
+    lt_win_module(${_m})
+    set_target_properties(${_m} PROPERTIES LINKER_LANGUAGE CXX)
+  endforeach()
 
 else()
 
@@ -747,11 +798,12 @@ endif()
 
 # Link with selected libs
 # (stdc++ skipped on Darwin: the CXX driver already links libc++ and the
-#  SDK aliases libstdc++ to it -> ld warns "ignoring duplicate libraries")
+#  SDK aliases libstdc++ to it -> ld warns "ignoring duplicate libraries";
+#  and on Windows, where llvm-mingw's C++ library is libc++ and has no libstdc++)
 target_link_libraries(rampart-llamacpp PRIVATE
     ${MTMD_LIBS}
     ${LLAMA_LIBS}
-    $<$<NOT:$<PLATFORM_ID:Darwin>>:stdc++>
+    $<$<NOT:$<OR:$<PLATFORM_ID:Darwin>,$<PLATFORM_ID:Windows>>>:stdc++>
 )
 target_include_directories(rampart-llamacpp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/extern/llama.cpp/tools/mtmd)
 add_dependencies(rampart-llamacpp mtmd)
@@ -772,7 +824,9 @@ target_link_libraries(rampart-sentencepiece PRIVATE
 # re-exports only the two the rest of the build calls.  If an upgrade starts calling
 # another one, a `-shared` link would leave it undefined and it would only surface as
 # a dlopen failure at require() time -- so fail the build here instead.
-if(TARGET lt-ggml-cpu-tiers)
+# (Not on Windows: a DLL cannot link with an unresolved symbol at all, so the link
+#  itself is the check; and nm sees no undefined symbols in a finished DLL.)
+if(TARGET lt-ggml-cpu-tiers AND NOT WIN32)
     foreach(_m rampart-llamacpp rampart-clip)
         add_custom_command(TARGET ${_m} POST_BUILD
             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check-cpu-tier-symbols.sh
@@ -786,7 +840,7 @@ endif()
 # while clip rides the exact same ggml set (CPU, or GPU cuda/metal) llama resolved.
 target_link_libraries(rampart-clip PRIVATE
     ${LLAMA_LIBS}
-    $<$<NOT:$<PLATFORM_ID:Darwin>>:stdc++>
+    $<$<NOT:$<OR:$<PLATFORM_ID:Darwin>,$<PLATFORM_ID:Windows>>>:stdc++>
 )
 
 if(TARGET lt-ggml-cpu-tiers)
@@ -797,18 +851,20 @@ endif()
 # rampart-langtools.so is the legacy combined module; its functionality is now
 # covered by the separate rampart-llamacpp / rampart-faiss / rampart-sentencepiece
 # modules, so it is built but intentionally NOT installed (skip its TARGETS + strip).
-install(TARGETS rampart-llamacpp
-  DESTINATION "${RP_PATH}/modules"
-)
-install(TARGETS rampart-faiss
-  DESTINATION "${RP_PATH}/modules"
-)
-install(TARGETS rampart-sentencepiece
-  DESTINATION "${RP_PATH}/modules"
-)
-install(TARGETS rampart-clip
-  DESTINATION "${RP_PATH}/modules"
-)
+# Where install(TARGETS) puts a module: <prefix>/modules.  On Windows a DLL also
+# has an import library (lib*.dll.a), which nothing loading the module needs:
+# leave it out of the default install (component lt_implibs).
+if(WIN32)
+  set(LT_MODULE_INSTALL RUNTIME DESTINATION "${RP_PATH}/modules"
+      ARCHIVE DESTINATION lib COMPONENT lt_implibs EXCLUDE_FROM_ALL)
+else()
+  set(LT_MODULE_INSTALL DESTINATION "${RP_PATH}/modules")
+endif()
+
+install(TARGETS rampart-llamacpp ${LT_MODULE_INSTALL})
+install(TARGETS rampart-faiss ${LT_MODULE_INSTALL})
+install(TARGETS rampart-sentencepiece ${LT_MODULE_INSTALL})
+install(TARGETS rampart-clip ${LT_MODULE_INSTALL})
 
 install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-llamacpp${LT_NAME_SUFFIX}.so\")")
 install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-faiss${LT_NAME_SUFFIX}.so\")")
@@ -901,6 +957,14 @@ if(ONNX_LIBS)
       # the session C ABI (dlsym'd by rampart-ocr) -- mirrors rampart-onnx.map
       "-Wl,-exported_symbol,_rp_onnx_sess_*"
     )
+  elseif(WIN32)
+    # ORT is Microsoft's onnxruntime.dll (cmake/windows/onnx.cmake), whose
+    # protobuf/abseil are private to it; installed beside the module, where
+    # rampart's dlopen finds a module's dependencies first
+    lt_win_module(rampart-onnx)
+    set_target_properties(rampart-onnx PROPERTIES LINKER_LANGUAGE CXX)
+    install(FILES ${LT_ORT_DLL} DESTINATION "${RP_PATH}/modules")
+    install(FILES ${LT_ORT_NOTICES} DESTINATION "${RP_PATH}/modules/onnxruntime-license")
   else()
     # Localize all of statically-linked ORT's symbols (bundled protobuf/abseil/
     # onnx/...) -- export only duk_open_module -- so they don't collide via
@@ -920,9 +984,9 @@ if(ONNX_LIBS)
   endif()
   target_link_libraries(rampart-onnx PRIVATE
     ${ONNX_LIBS}
-    $<$<NOT:$<PLATFORM_ID:Darwin>>:stdc++>
+    $<$<NOT:$<OR:$<PLATFORM_ID:Darwin>,$<PLATFORM_ID:Windows>>>:stdc++>
   )
-  install(TARGETS rampart-onnx DESTINATION "${RP_PATH}/modules")
+  install(TARGETS rampart-onnx ${LT_MODULE_INSTALL})
   install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-onnx.so\")")
   install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/onnx-test.js"
@@ -971,6 +1035,9 @@ if(ONNX_LIBS)
       "-Wl,-install_name,@rpath/rampart-ocr.so"
       "-Wl,-exported_symbol,_duk_open_module"
     )
+  elseif(WIN32)
+    # its own stb_image stays its own: a DLL resolves its references itself
+    lt_win_module(rampart-ocr)
   else()
     target_link_options(rampart-ocr PRIVATE
       "-Wl,-soname,@rpath/rampart-ocr.so"
@@ -981,7 +1048,7 @@ if(ONNX_LIBS)
     )
     target_link_libraries(rampart-ocr PRIVATE dl m)
   endif()
-  install(TARGETS rampart-ocr DESTINATION "${RP_PATH}/modules")
+  install(TARGETS rampart-ocr ${LT_MODULE_INSTALL})
   install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-ocr.so\")")
   install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/ocr-test.js"

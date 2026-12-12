@@ -45,6 +45,7 @@ function loadModule() {
         sp + '/build-gpu/rampart-onnx',
         sp + '/build_cpu/rampart-onnx',
         sp + '/build_gpu/rampart-onnx',
+        sp + '/build-win/rampart-onnx',     /* native Windows build */
         sp + '/modules/rampart-onnx',
         'rampart-onnx'
     ];

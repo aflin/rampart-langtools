@@ -37,10 +37,20 @@
 #include "ocr-layout.h"
 #include "ocr-rec.h"
 
+#ifdef _WIN32
+/* rampart's compat layer maps open() and close() with function-like macros,
+   which would also rewrite the rp_onnx_sess table's open/close members
+   (ONNX.open(...)).  This file calls neither POSIX function. */
+#undef open
+#undef close
+#endif
+
 /* get_current_thread() lives in the rampart binary.  WEAK so a non-rampart host
  * that dlopens this module for a future C API still loads (see rampart-onnx.c,
  * which does the same for the same reason). */
+#ifndef _WIN32   /* Windows: a plain reference -- see rampart-llamacpp.c */
 #pragma weak get_current_thread
+#endif
 
 /* ---- this.errMsg: warnings + non-fatal errors ------------------------------
  * The house convention (rampart-sql's errMsg, mirrored in rampart-onnx and

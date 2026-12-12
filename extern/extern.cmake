@@ -400,6 +400,10 @@ if(NOT LT_ONNX)
   set(ONNX_LIBS "")
   set(ONNX_GPU OFF)
   message(STATUS "rampart-onnx: disabled (LT_ONNX=0)")
+elseif(WIN32)
+  # native Windows: Microsoft's prebuilt ONNX Runtime DLL + extensions built
+  # with llvm-mingw -- see cmake/windows/onnx.cmake
+  include(${CMAKE_SOURCE_DIR}/cmake/windows/onnx.cmake)
 else()
 
 include(ExternalProject)

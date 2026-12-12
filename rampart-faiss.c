@@ -50,6 +50,31 @@
 #include <c_api/gpu/StandardGpuResources_c.h>
 #include <c_api/gpu/GpuAutoTune_c.h>
 #include <c_api/gpu/DeviceUtils_c.h>   /* faiss_get_num_gpus (rp_fgpu_*) */
+#ifdef _WIN32
+/* native-Windows GPU flavor: faiss is in an engine DLL built with MSVC
+   (cmake/windows/gpu-engine), delay-loaded -- see duk_open_module */
+#include "lt_engine.h"
+
+/* ... which opens index files with MSVC's C runtime: hand it each path as
+   rampart's own file functions see it ("/tmp" mapped, in the ANSI code page
+   that runtime's fopen takes) */
+static int lt_write_index_fname(const FaissIndex *idx, const char *fname)
+{
+    char *p = rpc_ansi_path(fname);
+    int rc = faiss_write_index_fname(idx, p ? p : fname);
+    free(p);
+    return rc;
+}
+static int lt_read_index_fname(const char *fname, int flags, FaissIndex **out)
+{
+    char *p = rpc_ansi_path(fname);
+    int rc = faiss_read_index_fname(p ? p : fname, flags, out);
+    free(p);
+    return rc;
+}
+#define faiss_write_index_fname lt_write_index_fname
+#define faiss_read_index_fname  lt_read_index_fname
+#endif
 #endif
 
 
@@ -1452,6 +1477,13 @@ static duk_ret_t open_faiss(duk_context *ctx)
 duk_ret_t duk_open_module(duk_context *ctx)
 #endif
 {
+#if defined(_WIN32) && defined(LT_ENABLE_GPU)
+    {   /* the engine is delay-loaded: load it now, finding its CUDA runtime */
+        char eerr[512];
+        if (lt_engine_load(LT_ENGINE_DLL, LT_CUDA_MAJOR, eerr, sizeof eerr) != 0)
+            RP_THROW(ctx, "rampart-faiss: %s", eerr);
+    }
+#endif
     duk_push_object(ctx);
 
     duk_push_c_function(ctx, faiss_open_factory, 3);

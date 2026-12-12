@@ -32,6 +32,7 @@ function loadModule() {
         sp + '/build-gpu/rampart-ocr',
         sp + '/build_cpu/rampart-ocr',
         sp + '/build_gpu/rampart-ocr',
+        sp + '/build-win/rampart-ocr',      /* native Windows build */
         sp + '/modules/rampart-ocr',
         'rampart-ocr'
     ];
