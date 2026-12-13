@@ -339,7 +339,7 @@ function runMediaTest() {
     var gpu = !!llamacpp.embedDefaults().gpuInUse;
     var STEP_WAIT = 300;   /* seconds */
     /* native Windows has no fork(): rampart.utils.fork() throws there */
-    if (/^Windows/.test(rampart.buildPlatform)) {
+    if (/^(?:[^;]*; *)?Windows/.test(rampart.buildPlatform)) {
         printf("- skipped: fork child (no fork() on native Windows)\n");
     } else {
     /* 32-bit CPU: the child skips its own load.  It inherits the parent's model,

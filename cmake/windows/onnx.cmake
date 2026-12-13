@@ -149,7 +149,7 @@ target_include_directories(onnx_shim_obj PRIVATE
 )
 target_compile_definitions(onnx_shim_obj PRIVATE RAMPART_ONNX_EXT=1)
 if(RP_COMPAT_CXX)
-  target_compile_options(onnx_shim_obj PRIVATE "SHELL:-include ${RP_COMPAT_CXX}" -DRP_CXX_MMAP_ONLY)
+  target_compile_options(onnx_shim_obj PRIVATE "SHELL:-include \"${RP_COMPAT_CXX}\"" -DRP_CXX_MMAP_ONLY)
 endif()
 # (-Wno-macro-redefined: ORT's header defines the SAL annotations itself when
 #  not built by MSVC; mingw's headers already have them)

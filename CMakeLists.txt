@@ -470,7 +470,7 @@ elseif(WIN32)
   # faiss has members of those names (rp_compat_cxx.h).
   if(RP_COMPAT_CXX)
     target_include_directories(faiss PRIVATE ${RP_COMPAT_INC})
-    target_compile_options(faiss PRIVATE "SHELL:-include ${RP_COMPAT_CXX}" -DRP_CXX_NO_RW)
+    target_compile_options(faiss PRIVATE "SHELL:-include \"${RP_COMPAT_CXX}\"" -DRP_CXX_NO_RW)
   else()
     message(WARNING "rampart's rp_compat_cxx.h not found: faiss index files bypass "
                     "rampart's path handling (\"/tmp\" is not mapped)")

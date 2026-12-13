@@ -103,18 +103,23 @@ include(${CMAKE_CURRENT_LIST_DIR}/windows/openblas.cmake)
 function(lt_win_module target)
   target_include_directories(${target} BEFORE PRIVATE ${RP_INCLUDE_DIR} ${RP_COMPAT_INC})
   target_compile_options(${target} PRIVATE
-    "$<$<COMPILE_LANGUAGE:C>:SHELL:-include ${RP_COMPAT_INC}/rp_compat.h>")
+    "$<$<COMPILE_LANGUAGE:C>:SHELL:-include \"${RP_COMPAT_INC}/rp_compat.h\">")
   # the C++ sources (clip_shim.cpp, faiss_detect.cpp) reach the compat layer
   # through <dlfcn.h> and the like: give them its C++ form, which takes the
   # C++ library headers first and leaves the I/O names (read, write, open,
   # close, ...) alone -- std::ifstream::read is called, not POSIX read()
   if(RP_COMPAT_CXX)
     target_compile_options(${target} PRIVATE
-      "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${RP_COMPAT_CXX}>"
+      "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${RP_COMPAT_CXX}\">"
       "$<$<COMPILE_LANGUAGE:CXX>:-DRP_CXX_MMAP_ONLY>")
   endif()
   target_link_libraries(${target} PRIVATE ${RP_IMPLIB} pthread)
   # export everything, as the .so builds do: rampart-sql and the sibling
   # modules find the rp_* C APIs with dlsym(RTLD_DEFAULT, ...)
   target_link_options(${target} PRIVATE -Wl,--export-all-symbols)
+  # The toolchain runtime (libc++, libunwind) is linked in: nothing of it is
+  # shipped as a DLL.  winpthreads is the exception in the other direction:
+  # rampart.exe exports its copy and RP_IMPLIB, first on the link line, is
+  # where the pthread functions resolve, so the process has one thread table.
+  target_link_options(${target} PRIVATE -static)
 endfunction()
