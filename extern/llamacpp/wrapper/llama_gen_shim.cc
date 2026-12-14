@@ -17,6 +17,7 @@
 
 #include "llama.h"
 #include "ggml-backend.h"     /* ggml_backend_dev_by_type: CPU-only context fallback */
+#include "lt_ggml_dl.h"       /* LT_SHARED_GGML: lazy load of the dlopen'd ggml backends */
 #include "common.h"
 #include "sampling.h"
 #include "chat.h"
@@ -640,7 +641,7 @@ static std::vector<llama_token> tokenize_prompt(lgen_engine *e, const common_cha
     std::vector<std::pair<size_t, size_t>> forged;
     size_t off = 0;
     for (const common_chat_prompt_part &part : p.parts) {
-        if (part.is_input) {
+        if (part.is_input()) {
             const std::string &s = part.text;
             for (size_t i = 0; i < s.size(); ) {
                 size_t best = 0;
@@ -852,6 +853,7 @@ llama_model *model_acquire_path(const char *path, const llama_model_params *mp,
     for (auto &e : g_model_cache)
         if (e.key == key) { e.refcount++; return e.model; }
 
+    lt_ggml_dl_load();
     llama_model *m = llama_model_load_from_file(path, *mp);
     if (!m) { set_err(err, errlen, "could not load model"); return nullptr; }
     g_model_cache.push_back({ key, m, 1 });

@@ -138,7 +138,7 @@ case "$STAGE" in
         -DCMAKE_BUILD_TYPE=Release \
         -DRP_PATH="$PREFIX" \
         -DRAMPART_EXECUTABLE="$PREFIX/bin/rampart" \
-        -DSUFFIX="$SUFFIX" $GPU_FLAGS $ONNX_FLAGS $ONNX_GATE
+        -DSUFFIX="$SUFFIX" $GPU_FLAGS $ONNX_FLAGS $ONNX_GATE ${LT_CMAKE_EXTRA:-}
     # LT_TARGET: optionally build ONE cmake target (e.g. onnxruntime_ep to get
     # just a flavor's ORT runtime dir without rebuilding llamacpp/faiss).
     # Parallelism for the MAIN build = all cores by default; override with
@@ -181,6 +181,15 @@ case "$STAGE" in
             install -m 755 "$so" "$PREFIX/modules/"
             strip -S "$PREFIX/modules/$(basename "$so")" 2>/dev/null || true
         done
+        # LT_SHARED_GGML: the shared llama.cpp beside the modules (build/llamacpp-<v> ->
+        # bin).  Replaced whole -- ggml dlopens every libggml-cpu-*.so in it, so no
+        # stale tier may survive (mirrors the CMake install rule).
+        gd="llamacpp${SUFFIX:+-$SUFFIX}"
+        if [ -L "$BUILD/$gd" ] && [ -d "$BUILD/bin" ]; then
+            rm -rf "$PREFIX/modules/$gd"; mkdir -p "$PREFIX/modules/$gd"
+            (cd "$BUILD/bin" && cp -a *.so *.so.* llama-server "$PREFIX/modules/$gd/" 2>/dev/null)
+            find "$PREFIX/modules/$gd" -type f -exec strip -S {} \; 2>/dev/null || true
+        fi
         # test scripts (mirror the CMake install(FILES ... test) list, so a graft
         # install matches a home-tier `cmake --install`)
         mkdir -p "$PREFIX/test"

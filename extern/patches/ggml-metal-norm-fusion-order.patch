@@ -1,0 +1,18 @@
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -150,6 +150,15 @@
+     }
+ 
+     for (int j = 1; j < n_ops; j++) {
++        // rampart-langtools: fuse only when the previous node is src0, as before a83d68b56
++        // (#32300).  With mul(w, norm(x)) and w itself a graph node (CLIP's ggml_repeat'd
++        // LayerNorm weights) the allocator may place the MUL's output in w's buffer, and the
++        // fused kernel then overwrites the weights it is still reading: NaN CLIP image vectors
++        // on Metal.  The use-count check above (#34108) does not cover this.
++        if (nodes[j]->src[0] != nodes[j - 1]) {
++            return false;
++        }
++
+         // MUL/ADD are commutative, the previous node can be either operand
+         const ggml_tensor * src = nodes[j]->src[0] == nodes[j - 1] ? nodes[j]->src[1] : nodes[j]->src[0];
+ 

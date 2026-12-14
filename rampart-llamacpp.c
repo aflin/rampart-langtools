@@ -21,6 +21,7 @@
 #include <pthread.h>
 #include "llama.h"
 #include "ggml-backend.h"     /* ggml_backend_dev_by_type: CPU-only context fallback */
+#include "lt_ggml_dl.h"       /* LT_SHARED_GGML: lazy load of the dlopen'd ggml backends */
 #include "llama_gen_shim.h"   /* C ABI for the multi-session generation engine */
 #include "mtmd.h"             /* multimodal projector (images/audio -> embeddings) */
 #include "mtmd-helper.h"      /* bitmap decode from file/buffer (stb_image, miniaudio) */
@@ -312,6 +313,7 @@ static int lt_gpu_backend_kind(void)
     /* a parent that touched the GPU without getting that far (refused device,
      * or rampart-clip): enumerating here would abort the same way */
     if (lt_gpu_forked()) return 0;
+    lt_ggml_dl_load();
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         enum ggml_backend_dev_type t = ggml_backend_dev_type(ggml_backend_dev_get(i));
         if (t == GGML_BACKEND_DEVICE_TYPE_GPU)  { kind = 2; break; }
@@ -3512,6 +3514,7 @@ void *rp_embed_load(const char *path, char *err, size_t errlen)
         }
     }
 #endif
+    lt_ggml_dl_load();
     h->lmodel = llama_model_load_from_file(path, mp);
     lt_gpu_note();
     if (!h->lmodel) {
@@ -3937,6 +3940,7 @@ static duk_ret_t llamacpp_model_info(duk_context *ctx)
     mp.vocab_only   = true;   /* metadata + vocab only -- no weights, no GPU upload */
     mp.n_gpu_layers = 0;      /* belt-and-suspenders: never touch the GPU here */
 
+    lt_ggml_dl_load();
     struct llama_model *m = llama_model_load_from_file(path, mp);
     lt_gpu_note();
     if (!m)
@@ -5153,6 +5157,7 @@ duk_ret_t duk_open_module(duk_context *ctx)
         if (!getenv("RAMPART_METAL_RESIDENCY"))
             setenv("GGML_METAL_NO_RESIDENCY", "1", 1);
 #endif
+        lt_ggml_dl_scrub_env();   /* LT_SHARED_GGML: ignore a foreign GGML_BACKEND_PATH */
         CALLOC(cap, sizeof(struct llog_cap));
         pthread_mutex_init(&cap->mutex, NULL);
         llama_log_set(llamacpp_logger, cap);

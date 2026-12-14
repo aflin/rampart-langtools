@@ -63,6 +63,7 @@
 #include "rp-embed-cache.h"
 #include "mtmd.h"             /* rampart-llamacpp.c's multimodal projector calls */
 #include "mtmd-helper.h"
+#include "lt_ggml_dl.h"        /* LT_SHARED_GGML: lazy load of the dlopen'd ggml backends */
 
 /* *******************************************************
                 LLAMACPP INCLUDE

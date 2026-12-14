@@ -4,11 +4,76 @@
 
 | | |
 |---|---|
-| **Upstream tag** | `b12826` |
-| **Upstream commit** | `8e23278c7` (tag b12826; extracted via `git archive` from a local clone) |
-| **Tag date** | 2026-11-27 |
+| **Upstream tag** | `b13258` |
+| **Upstream commit** | (tag b13258; extracted via `git archive` from a local clone) |
+| **Tag date** | 2026-12-13 |
 | **ggml version** | 1.1.1 |
 | **Source** | https://github.com/ggml-org/llama.cpp |
+
+### Shared llama.cpp: `LT_SHARED_GGML` (2026-12-13)
+
+On Linux x86_64/aarch64 llama.cpp is now built the way upstream ships it:
+`BUILD_SHARED_LIBS` + `GGML_BACKEND_DL` + `GGML_CPU_ALL_VARIANTS` (extern/extern.cmake).
+Every library, the dlopen'd backends and `llama-server` go to one directory,
+installed as `modules/llamacpp-<variant>/` beside the modules (like `onnx-cuNN/`):
+
+```
+modules/rampart-llamacpp_cu12.so  rampart-clip_cu12.so     (~0.4 MB each: no ggml inside)
+modules/llamacpp-cu12/  libggml-base  libggml  libllama  libllama-common  libmtmd
+                        libggml-cuda.so  libggml-cpu-<isa>.so (x64 .. sapphirerapids)
+                        libllama-server-impl.so  llama-server
+```
+
+- **One copy of the CUDA kernels** per variant, shared by rampart-llamacpp, rampart-clip
+  and llama-server (they map the same `libggml-cuda.so`).  cu12 x86, stripped: 412 MB of
+  modules (each carried its own ggml-cuda) -> 239 MB *including* llama-server.  CPU:
+  25 MB -> 45 MB (upstream's 15 CPU tiers vs our 4).
+- **CPU tiers are upstream's** (`libggml-cpu-<isa>.so`, picked by ggml's CPUID scorer at
+  load); `cmake/ggml-cpu-tiers.cmake` is used only by static builds.  rdev (Westmere, no
+  AVX) loads the `sse42` tier.
+- **Backends load lazily** (`extern/llamacpp/wrapper/lt_ggml_dl.h`): ggml has no devices
+  until `ggml_backend_load_all_from_path(<module dir>/llamacpp-<variant>)` runs, and
+  loading the CUDA backend initializes CUDA -- so it runs at the first device query or
+  model load (`lt_gpu_backend_kind`, the model loads, the gen shim, clip's once-init),
+  never at `require()`, which must stay fork-safe.  The first module there loads them for
+  both (one libggml, one registry).  The directory is found with `dladdr`, as
+  `onnx_shim.cc` finds `onnx-cuNN/`.
+- **No backend may be linked or called directly**: clip used `ggml_backend_cpu_init()`
+  (a symbol in the dlopen'd CPU backend); it now uses `ggml_backend_init_by_type(CPU)`,
+  which works in both modes.  Our own cudart calls (fork guard, GPU-arch guard) still
+  link cudart, which libggml-cuda.so loads anyway.
+- **DT_RPATH, not RUNPATH** (`-Wl,--disable-new-dtags`) on the libs and modules: RUNPATH
+  loses to `LD_LIBRARY_PATH`, and another llama.cpp there (same sonames) would be loaded.
+- **Install empties the directory first**: ggml dlopens *every* `libggml-cpu-*.so` it
+  finds, so a tier left by an older install would load against the new libggml-base.
+- llama.cpp hard-codes its output dir to `<build>/bin`; `<build>/llamacpp-<variant>` is a
+  symlink to it, so a build-tree module finds its libs exactly as an installed one does.
+- `-pthread` is added to llama.cpp's link flags: the faiss setup FORCEs
+  `CMAKE_THREAD_LIBS_INIT ""`, so from the second configure on `Threads::Threads` is
+  empty -- fatal for shared libs/executables on glibc < 2.34.
+- **llama-server is API-only**: `LLAMA_USE_PREBUILT_UI` / `LLAMA_BUILD_UI` are forced OFF.
+  Upstream fetches the chat web UI from a Hugging Face bucket at build time, keyed by a
+  git build number our vendored tree lacks -- no UI or an unverified one, off the network.
+- `GGML_BACKEND_PATH` is unset at `require()` (`lt_ggml_dl_scrub_env()`): ggml's
+  `ggml_backend_load_all_from_path()` also loads that file, so another llama.cpp setup's
+  value would load its backend into rampart.
+- Licenses for everything in `llamacpp-<variant>/` are listed in rampart's
+  `licenses/BUNDLED-LIBRARIES.txt` (llama.cpp, cpp-httplib, Wuffs, miniaudio, xxHash, ...);
+  re-check `vendor/` on every upgrade for additions.
+- Static builds (`-DLT_SHARED_GGML=OFF`) are unchanged: 32-bit ARM (no upstream CPU
+  variants), macOS, FreeBSD and Windows still use them.
+
+### b12826 -> b13258 (2026-12-13): stb replaced by Wuffs; one shim fix
+
+- **mtmd decodes images with Wuffs** (#34268), a real static library: `libvendor-wuffs.a`
+  had to be added to `MTMD_LIBS` and `--exclude-libs` (missing, every image/audio call
+  failed: undefined `wuffs_image_*` on Linux, a crash on macOS where undefined symbols
+  link).  **Check every upgrade for new vendor libraries mtmd links.**  Wuffs accepts
+  progressive JPEGs and PPM (netpbm module), so `stb-progressive-jpeg.patch` is gone.
+- Shim: `common_chat_prompt_part::is_input` became a method.
+- `ggml-metal-norm-fusion-order.patch` re-anchored: upstream #34108 added a use-count
+  check to the same function, which does NOT cover CLIP's aliased weight; the patch now
+  just requires the norm chain in src0.
 
 ### b11798 -> b12826 (2026-11-28): three new local patches, one cmake line
 
@@ -314,7 +379,6 @@ extern/patches/ggml-metal-no-device.patch         ggml_backend_metal_reg: regist
 extern/patches/ggml-metal-norm-fusion-order.patch revert a83d68b56: fuse NORM+MUL/ADD only with the norm as src0
 extern/patches/mtmd-model-alloc.patch             mtmd model load_tensors: NULL weight buffer
 extern/patches/mtmd-no-threadpool.patch           mtmd subcontext: no persistent CPU threadpool (fork)
-extern/patches/stb-progressive-jpeg.patch         stb_image: decode every progressive block (#32842)
 ```
 
 **ggml-metal-no-device.patch:** every macOS build compiles Metal in (also Intel, where
@@ -347,7 +411,6 @@ cd extern/llama.cpp
 for p in ../patches/*.patch; do patch -p1 --no-backup-if-mismatch < "$p"; done
 grep -rn "rampart-langtools:" ggml/src/ggml-metal/    # expect 5 hits
 grep -rn "rampart-langtools:" tools/mtmd/             # expect 2 hits
-grep -rn "rampart-langtools:" vendor/stb/             # expect 1 hit
 ```
 
 **Both the patched tree and the patch files are committed. That is not redundant.** The
@@ -370,10 +433,9 @@ mk() {  # patch-name file...
 mk ggml-metal-context           ggml/src/ggml-metal/ggml-metal-context.m
 mk ggml-metal-device            ggml/src/ggml-metal/ggml-metal-device.m
 mk ggml-metal-no-device         ggml/src/ggml-metal/ggml-metal.cpp
-mk ggml-metal-norm-fusion-order ggml/src/ggml-metal/ggml-metal-fusion.cpp ggml/src/ggml-metal/ggml-metal-ops.cpp
+mk ggml-metal-norm-fusion-order ggml/src/ggml-metal/ggml-metal-fusion.cpp
 mk mtmd-model-alloc             tools/mtmd/mtmd-model.cpp
 mk mtmd-no-threadpool           tools/mtmd/mtmd-subcontext.cpp
-mk stb-progressive-jpeg         vendor/stb/stb_image.h
 ```
 
 Then round-trip them — this proves the patch set fully reproduces the vendored tree:

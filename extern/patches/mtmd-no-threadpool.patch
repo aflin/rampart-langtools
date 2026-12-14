@@ -1,0 +1,15 @@
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -68,7 +68,11 @@
+ 
+ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
+                              ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+-    threadpool = mtmd_threadpool_init(n_threads);
++    // rampart-langtools: no persistent pool -- its worker threads do not survive fork(),
++    // so a forked CPU child using an inherited projector spun forever in ggml_barrier.
++    // With none, ggml makes a pool per graph, as before b12627.
++    (void) mtmd_threadpool_init;
++    threadpool = nullptr;
+ 
+     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+     if (!backend_cpu) {

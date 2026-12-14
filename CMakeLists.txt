@@ -64,7 +64,9 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/extern/extern.cmake)
 # Several ggml-cpu ISA tiers inside ONE module, picked by CPUID at runtime, so a
 # shipped CPU build runs on any x86-64 without giving up AVX2/AVX-512 speed on
 # hardware that has them.  Must come after extern.cmake (needs the ggml-cpu target).
-include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ggml-cpu-tiers.cmake)
+if(NOT LT_SHARED_GGML)   # shared mode: upstream's dlopen'd libggml-cpu-<isa>.so tiers instead
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ggml-cpu-tiers.cmake)
+endif()
 
 if(TARGET lt-ggml-cpu-tiers)
     # the x64 tier IS libggml-cpu.a (namespaced), so the archive itself must leave the
@@ -147,7 +149,25 @@ set(LLAMA_LIBS
 set(MTMD_LIBS
     ${CMAKE_CURRENT_BINARY_DIR}/extern/llama.cpp/tools/mtmd/libmtmd.a
     ${CMAKE_CURRENT_BINARY_DIR}/extern/llama.cpp/vendor/hash/libvendor-hash.a
+    # image decoding (Wuffs replaced the header-only stb in llama.cpp b13xxx, #34268)
+    ${CMAKE_CURRENT_BINARY_DIR}/extern/llama.cpp/vendor/wuffs/libvendor-wuffs.a
 )
+
+if(LT_SHARED_GGML)
+  # Shared llama.cpp (extern/extern.cmake): link the targets -- libllama-common.so,
+  # libllama.so, libmtmd.so, libggml.so, libggml-base.so in ${LT_GGML_LIBDIR}.  No
+  # backend is linked: ggml dlopens libggml-cpu-<isa>.so / libggml-cuda.so from that
+  # directory at runtime (lt_ggml_dl.h).  libllama-common-base stays a static archive.
+  set(_lt_llama_shared
+      llama-common
+      ${CMAKE_CURRENT_BINARY_DIR}/extern/llama.cpp/common/libllama-common-base.a
+      llama ggml ggml-base)
+  foreach(_v LIBS LLAMA_LIBS)
+    list(FILTER ${_v} EXCLUDE REGEX "extern/llama\\.cpp/(common|src|ggml/src)/lib")
+    list(INSERT ${_v} 0 ${_lt_llama_shared})
+  endforeach()
+  set(MTMD_LIBS mtmd)
+endif()
 
 set(FAISS_LIBS
     ${CMAKE_CURRENT_BINARY_DIR}/extern/faiss/c_api/libfaiss_c.a
@@ -240,11 +260,14 @@ function(find_libraries_in_dirs OUT_LIST_VAR)
     set(${OUT_LIST_VAR} "${_found_list}" PARENT_SCOPE)
 endfunction()
 
-# The big one
+# The legacy combined module.  Not distributed or used any longer (its functionality
+# is in rampart-llamacpp / rampart-faiss / rampart-sentencepiece), so it is no longer
+# built by default: EXCLUDE_FROM_ALL keeps `make rampart-langtools` possible and
+# every target_* call below valid, but `make` / `cmake --build` / the ovens skip it.
 if(NOT WIN32)   # PE code is not position-independent in that sense; clang rejects -fPIC there
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fPIC")
 endif()
-add_library(rampart-langtools SHARED
+add_library(rampart-langtools SHARED EXCLUDE_FROM_ALL
     faiss_detect.cpp
     rampart-langtools.c
     rp-chunker.c
@@ -282,7 +305,11 @@ target_include_directories(rampart-clip PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/exte
 # path (libllama-common.a etc.); without the target-level edges a fresh
 # parallel build can reach the link step before those archives exist
 # ("No rule to make target ... libllama-common.a").
-add_dependencies(rampart-clip ggml ggml-cpu ggml-base llama llama-common)
+if(TARGET ggml-cpu)          # absent in LT_SHARED_GGML builds (ggml-cpu-<isa> tiers, via ggml)
+  add_dependencies(rampart-clip ggml ggml-cpu ggml-base llama llama-common)
+else()
+  add_dependencies(rampart-clip ggml ggml-base llama llama-common)
+endif()
 # clip's per-platform link options (soname/install_name, -Bsymbolic-functions,
 # and --exclude-libs to hide the vendored ggml) live in the Apple / Linux
 # target_link_options blocks below, alongside the other modules'.
@@ -529,7 +556,12 @@ else()
 
   find_libraries_in_dirs(FOUND_LIBS FILES ${LIB_FILES} DIRS ${LIB_DIRS} PREFIX LIB_)
 
-  if(LT_ENABLE_GPU)
+  if(LT_ENABLE_GPU AND LT_SHARED_GGML)
+    # libggml-cuda.so is dlopen'd at runtime, not linked.  cudart stays linked: the
+    # fork guard / GPU-arch guard in rampart-llamacpp.c call it directly.
+    list(APPEND LIBS       ${FOUND_LIBS})
+    list(APPEND LLAMA_LIBS ${FOUND_LIBS})
+  elseif(LT_ENABLE_GPU)
     list(APPEND LIBS
       ${CMAKE_CURRENT_BINARY_DIR}/extern/llama.cpp/ggml/src/ggml-cuda/libggml-cuda.a
       ${FOUND_LIBS}
@@ -577,7 +609,7 @@ else()
   target_link_options(rampart-langtools PRIVATE
     "-Wl,-soname,@rpath/rampart-langtools${LT_NAME_SUFFIX}.so"
     "-Wl,-Bsymbolic"
-    "-Wl,--exclude-libs,libmtmd.a:libvendor-hash.a"   # as rampart-llamacpp, below
+    "-Wl,--exclude-libs,libmtmd.a:libvendor-hash.a:libvendor-wuffs.a"   # as rampart-llamacpp, below
   )
 
   # mtmd's clip_*/mtmd_* stay private to this module (rampart dlopens RTLD_GLOBAL,
@@ -585,7 +617,7 @@ else()
   target_link_options(rampart-llamacpp PRIVATE
     "-Wl,-soname,@rpath/rampart-llamacpp${LT_NAME_SUFFIX}.so"
     "-Wl,-Bsymbolic"               # data too: see rampart-langtools above
-    "-Wl,--exclude-libs,libmtmd.a:libvendor-hash.a"
+    "-Wl,--exclude-libs,libmtmd.a:libvendor-hash.a:libvendor-wuffs.a"
   )
 
   target_link_options(rampart-faiss PRIVATE
@@ -656,14 +688,33 @@ endif()
 # rampart-graphicsmagick.so in the main build.  $ORIGIN is honoured
 # by both glibc's rtld and FreeBSD's rtld.
 set(LT_RPATH "\$ORIGIN/../lib")
+# the modules that link llama.cpp: rampart-llamacpp, rampart-clip (and the unbuilt
+# umbrella).  Only they get the shared llama.cpp dir; faiss, sentencepiece, onnx and
+# ocr don't use it and keep plain LT_RPATH.
+set(LT_GGML_RPATH "${LT_RPATH}")
+if(LT_SHARED_GGML)
+  # + the shared llama.cpp beside the module (modules/llamacpp-<variant>/), as DT_RPATH
+  # so it wins over LD_LIBRARY_PATH (see extern/extern.cmake)
+  set(LT_GGML_RPATH "\$ORIGIN/${LT_GGML_DIR_NAME}:\$ORIGIN/../lib")
+  foreach(_m rampart-langtools rampart-llamacpp rampart-clip)
+    target_link_options(${_m} PRIVATE "-Wl,--disable-new-dtags")
+    # the build tree mirrors the install (llamacpp-<variant> -> bin), so the build-tree
+    # module can carry the install RPATH as is: no build paths, graft-installable
+    set_target_properties(${_m} PROPERTIES BUILD_WITH_INSTALL_RPATH ON)
+    target_compile_definitions(${_m} PRIVATE LT_GGML_DL=1 "LT_GGML_DIR_NAME=\"${LT_GGML_DIR_NAME}\"")
+    # the backends are not link dependencies (dlopen'd): build them, and the server,
+    # whenever a module is built so the directory is always complete
+    add_dependencies(${_m} ggml llama-server)
+  endforeach()
+endif()
 
 set_target_properties(
     rampart-langtools
     PROPERTIES SUFFIX ".so"
     PREFIX ""
     OUTPUT_NAME "rampart-langtools${LT_NAME_SUFFIX}"
-    INSTALL_RPATH "${LT_RPATH}"
-    BUILD_RPATH   "${LT_RPATH}"
+    INSTALL_RPATH "${LT_GGML_RPATH}"
+    BUILD_RPATH   "${LT_GGML_RPATH}"
 )
 
 set_target_properties(
@@ -671,8 +722,8 @@ set_target_properties(
     PROPERTIES SUFFIX ".so"
     PREFIX ""
     OUTPUT_NAME "rampart-llamacpp${LT_NAME_SUFFIX}"
-    INSTALL_RPATH "${LT_RPATH}"
-    BUILD_RPATH   "${LT_RPATH}"
+    INSTALL_RPATH "${LT_GGML_RPATH}"
+    BUILD_RPATH   "${LT_GGML_RPATH}"
 )
 
 set_target_properties(
@@ -680,8 +731,8 @@ set_target_properties(
     PROPERTIES SUFFIX ".so"
     PREFIX ""
     OUTPUT_NAME "rampart-clip${LT_NAME_SUFFIX}"
-    INSTALL_RPATH "${LT_RPATH}"
-    BUILD_RPATH   "${LT_RPATH}"
+    INSTALL_RPATH "${LT_GGML_RPATH}"
+    BUILD_RPATH   "${LT_GGML_RPATH}"
 )
 
 set_target_properties(
@@ -857,7 +908,7 @@ endif()
 
 # rampart-langtools.so is the legacy combined module; its functionality is now
 # covered by the separate rampart-llamacpp / rampart-faiss / rampart-sentencepiece
-# modules, so it is built but intentionally NOT installed (skip its TARGETS + strip).
+# modules, so it is neither built by default (EXCLUDE_FROM_ALL) nor installed.
 # Where install(TARGETS) puts a module: <prefix>/modules.  On Windows a DLL also
 # has an import library (lib*.dll.a), which nothing loading the module needs:
 # leave it out of the default install (component lt_implibs).
@@ -869,6 +920,22 @@ else()
 endif()
 
 install(TARGETS rampart-llamacpp ${LT_MODULE_INSTALL})
+if(LT_SHARED_GGML)
+  # the shared llama.cpp: libs, dlopen'd backends and llama-server, as one directory.
+  # Emptied first: ggml dlopens EVERY libggml-cpu-*.so it finds there, so a tier left
+  # over from an older install would load against the new libggml-base.
+  set(_lt_gdir "${RP_PATH}/modules/${LT_GGML_DIR_NAME}")
+  # $ENV{DESTDIR}: install(CODE) paths are not re-rooted for a staged install
+  install(CODE "file(REMOVE_RECURSE \"\$ENV{DESTDIR}${_lt_gdir}\")")
+  install(DIRECTORY ${LT_GGML_LIBDIR}/ DESTINATION "${_lt_gdir}"
+          USE_SOURCE_PERMISSIONS FILES_MATCHING PATTERN "*.so" PATTERN "*.so.*" PATTERN "llama-server")
+  install(CODE "file(GLOB _f LIST_DIRECTORIES false \"\$ENV{DESTDIR}${_lt_gdir}/*\")
+    foreach(_x IN LISTS _f)
+      if(NOT IS_SYMLINK \"\${_x}\")
+        execute_process(COMMAND strip -S \"\${_x}\")
+      endif()
+    endforeach()")
+endif()
 install(TARGETS rampart-faiss ${LT_MODULE_INSTALL})
 install(TARGETS rampart-sentencepiece ${LT_MODULE_INSTALL})
 install(TARGETS rampart-clip ${LT_MODULE_INSTALL})

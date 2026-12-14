@@ -18,6 +18,9 @@
  *
  * Three rules (as elsewhere in langtools): failures throw a JS Error; warnings
  * go to `errMsg`; nothing is written to stdout/stderr. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE   /* dladdr / Dl_info for lt_ggml_dl.h (LT_SHARED_GGML) */
+#endif
 
 #include <stdarg.h>
 #include <string.h>
@@ -28,6 +31,7 @@
 #include "rampart.h"
 #include "rp-utf8.h"       /* lt_utf8: CESU-8 from JS strings -> UTF-8 */
 #include "clip_shim.h"
+#include "lt_ggml_dl.h"     /* LT_SHARED_GGML: lt_ggml_dl_scrub_env() */
 #if defined(_WIN32) && defined(LT_ENABLE_GPU)
 /* native-Windows GPU flavor: the CLIP shim lives in the engine DLL, which calls
    back through hooks (cmake/windows/gpu-engine/lt_engine.h) */
@@ -416,6 +420,7 @@ static void clip_warn_str(const char *s) { clip_warn("%s", s); }
 #endif
 
 duk_ret_t duk_open_module(duk_context *ctx) {
+    lt_ggml_dl_scrub_env();    /* LT_SHARED_GGML: ignore a foreign GGML_BACKEND_PATH */
 #if defined(_WIN32) && defined(LT_ENABLE_GPU)
     {   /* the engine is delay-loaded: load it now, finding its CUDA runtime */
         char eerr[512];

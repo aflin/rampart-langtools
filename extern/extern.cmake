@@ -2,6 +2,36 @@ set(EXTERN_DIR ${CMAKE_SOURCE_DIR}/extern)
 
 # LLAMA.CPP
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+# LT_SHARED_GGML: build llama.cpp as SHARED libraries with dlopen'd ggml backends
+# (upstream's release layout: BUILD_SHARED_LIBS + GGML_BACKEND_DL + GGML_CPU_ALL_VARIANTS)
+# instead of linking ggml statically into every module.  Everything llama.cpp builds --
+# libggml-base, libggml, libggml-cpu-<isa>.so tiers, libggml-cuda.so, libllama, libmtmd,
+# libllama-common, llama-server -- lands in ONE directory, ${LT_GGML_LIBDIR}, installed
+# as modules/llamacpp-<variant>/ beside the modules (like onnx-cuNN/).  rampart-llamacpp,
+# rampart-clip and llama-server then share one copy of the CUDA kernels, and the CPU ISA
+# tiers are upstream's (cmake/ggml-cpu-tiers.cmake is skipped).  Linux only for now.
+# Default ON for Linux x86_64 / aarch64 (where upstream has runtime CPU variants);
+# 32-bit ARM, macOS, FreeBSD and Windows keep the static build for now.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64")
+  set(_lt_shared_default ON)
+else()
+  set(_lt_shared_default OFF)
+endif()
+option(LT_SHARED_GGML "llama.cpp as shared libs + dlopen'd ggml backends (modules/llamacpp-<variant>/)" ${_lt_shared_default})
+if(LT_SHARED_GGML AND (APPLE OR WIN32))
+  message(FATAL_ERROR "LT_SHARED_GGML is Linux-only so far")
+endif()
+if(SUFFIX)
+  set(LT_GGML_DIR_NAME "llamacpp-${SUFFIX}")
+else()
+  set(LT_GGML_DIR_NAME "llamacpp")
+endif()
+# llama.cpp writes every library and executable to ${CMAKE_BINARY_DIR}/bin (its top
+# CMakeLists sets the output directories unconditionally), so that IS the directory;
+# a ${LT_GGML_DIR_NAME} -> bin symlink beside the modules makes the build tree look
+# like the install (the modules' RPATH is $ORIGIN/${LT_GGML_DIR_NAME}).
+set(LT_GGML_LIBDIR ${CMAKE_BINARY_DIR}/bin)
 # NOTE: LLAMA_CURL is gone -- llama.cpp dropped libcurl for its own vendored
 # cpp-httplib (built from source in extern/llama.cpp/vendor), so there is nothing
 # to switch off.  It has been deprecated since at least b9494, so the old
@@ -46,8 +76,15 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
       set(LT_ARM_ARCH "armv8-a")
     endif()
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
-    set(GGML_CPU_ARM_ARCH "${LT_ARM_ARCH}" CACHE STRING "" FORCE)
-    message(STATUS "rampart-langtools: portable ARM build -- GGML_NATIVE off, -march=${LT_ARM_ARCH}")
+    if(LT_SHARED_GGML)
+      # upstream's runtime-picked armv8.x CPU variants replace the one pinned -march
+      # (GGML_CPU_ALL_VARIANTS refuses GGML_CPU_ARM_ARCH)
+      unset(GGML_CPU_ARM_ARCH CACHE)
+      message(STATUS "rampart-langtools: portable ARM build -- GGML_NATIVE off, runtime CPU variants")
+    else()
+      set(GGML_CPU_ARM_ARCH "${LT_ARM_ARCH}" CACHE STRING "" FORCE)
+      message(STATUS "rampart-langtools: portable ARM build -- GGML_NATIVE off, -march=${LT_ARM_ARCH}")
+    endif()
   else()
     # macOS: bare-metal -mcpu=native is optimal (gets i8mm), but a virtualized guest
     # (e.g. macOS in UTM) advertises i8mm it can't execute; ggml then emits +noi8mm
@@ -159,7 +196,53 @@ set(_LT_TP_SAVED_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS} -w")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -w")
 
+if(LT_SHARED_GGML)
+  # Shared llama.cpp: every .so and llama-server go to ${LT_GGML_LIBDIR}, each finding
+  # the others through RPATH $ORIGIN.  DT_RPATH (--disable-new-dtags), not RUNPATH:
+  # RUNPATH is searched AFTER LD_LIBRARY_PATH, so a user's other llama.cpp build on
+  # that path (same sonames, libggml-base.so.1 ...) would be picked up instead of ours.
+  set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
+  set(GGML_BACKEND_DL ON CACHE BOOL "" FORCE)
+  set(GGML_CPU_ALL_VARIANTS ON CACHE BOOL "" FORCE)
+  set(LLAMA_BUILD_TOOLS  ON CACHE BOOL "" FORCE)   # tools/ holds llama-server; all
+  set(LLAMA_BUILD_SERVER ON CACHE BOOL "" FORCE)   # EXCLUDE_FROM_ALL: built on demand
+  # llama-server ships API-only: no embedded chat web UI.  Upstream's default fetches
+  # a prebuilt UI from a Hugging Face bucket AT BUILD TIME, keyed by a git build number
+  # our vendored tree doesn't have (it reads rampart-langtools' git instead) -- so the
+  # result was no UI, or an unverified one, from a network fetch.  Off = offline,
+  # reproducible builds; the full OpenAI-compatible HTTP API is unaffected.
+  set(LLAMA_USE_PREBUILT_UI OFF CACHE BOOL "" FORCE)
+  set(LLAMA_BUILD_UI        OFF CACHE BOOL "" FORCE)
+  set(_LT_SAVED_SHARED_LDFLAGS "${CMAKE_SHARED_LINKER_FLAGS}")
+  set(_LT_SAVED_MODULE_LDFLAGS "${CMAKE_MODULE_LINKER_FLAGS}")
+  set(_LT_SAVED_EXE_LDFLAGS    "${CMAKE_EXE_LINKER_FLAGS}")
+  set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
+  set(CMAKE_INSTALL_RPATH "\$ORIGIN")
+  # -pthread explicitly: the faiss setup below FORCEs CMAKE_THREAD_LIBS_INIT "" into the
+  # cache, so from the second configure on Threads::Threads links nothing -- harmless
+  # for the static modules (they add -lpthread themselves), fatal for shared libs and
+  # llama-server on glibc < 2.34 ("undefined reference to pthread_create").
+  set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--disable-new-dtags -pthread")
+  set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,--disable-new-dtags -pthread")
+  set(CMAKE_EXE_LINKER_FLAGS    "${CMAKE_EXE_LINKER_FLAGS} -Wl,--disable-new-dtags -pthread")
+  message(STATUS "rampart-langtools: shared llama.cpp + dlopen'd ggml backends -> ${LT_GGML_LIBDIR}")
+else()
+  set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+  set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)
+endif()
+
 add_subdirectory(${EXTERN_DIR}/llama.cpp ${CMAKE_BINARY_DIR}/extern/llama.cpp EXCLUDE_FROM_ALL)
+
+if(LT_SHARED_GGML)
+  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+  file(MAKE_DIRECTORY ${LT_GGML_LIBDIR})
+  file(CREATE_LINK bin ${CMAKE_BINARY_DIR}/${LT_GGML_DIR_NAME} SYMBOLIC)
+  set(CMAKE_BUILD_WITH_INSTALL_RPATH OFF)
+  unset(CMAKE_INSTALL_RPATH)
+  set(CMAKE_SHARED_LINKER_FLAGS "${_LT_SAVED_SHARED_LDFLAGS}")
+  set(CMAKE_MODULE_LINKER_FLAGS "${_LT_SAVED_MODULE_LDFLAGS}")
+  set(CMAKE_EXE_LINKER_FLAGS    "${_LT_SAVED_EXE_LDFLAGS}")
+endif()
 
 # SENTENCEPIECE
 set(SPM_ENABLE_SHARED OFF CACHE BOOL "" FORCE)
@@ -362,6 +445,10 @@ target_include_directories(llama_gen_shim_obj PRIVATE
     ${EXTERN_DIR}/llama.cpp/ggml/include
 )
 add_dependencies(llama_gen_shim_obj llama-common llama ggml)
+if(LT_SHARED_GGML)
+  # its model load must load the dlopen'd backends first (lt_ggml_dl.h)
+  target_compile_definitions(llama_gen_shim_obj PRIVATE LT_GGML_DL=1 "LT_GGML_DIR_NAME=\"${LT_GGML_DIR_NAME}\"")
+endif()
 # The shim includes llama.cpp's vendored jinja headers, whose unused static
 # helpers trip -Wunused-function in this TU (the shim builds with full
 # warnings, unlike the -w'd llama.cpp subdir). Flag accepted by gcc + clang.

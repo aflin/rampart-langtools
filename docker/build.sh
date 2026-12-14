@@ -38,6 +38,7 @@
 #                           (fewer arches -> far less RAM -> raise PARALLEL)
 #      ONNX_CUDA_MINIMAL    1 = cuBLAS-only CUDA EP, no cuDNN (smaller; fewer GPU ops)
 #      LT_TARGET            build ONE cmake target, e.g. onnxruntime_ep
+#      LT_CMAKE_EXTRA       extra cmake -D flags, e.g. -DLT_SHARED_GGML=ON
 #
 #   e.g.  ONNX_CUDA_PARALLEL=3 ./build.sh build cu12
 #
@@ -178,7 +179,7 @@ do_build() {
         -e ONNX_CUDA_MINIMAL="${ONNX_CUDA_MINIMAL:-}" \
         -e ONNX_NVCC_THREADS="${ONNX_NVCC_THREADS:-}" -e ONNX_FLASH_NVCC_THREADS="${ONNX_FLASH_NVCC_THREADS:-}" \
         -e ONNX_CPU_PARALLEL="${ONNX_CPU_PARALLEL:-}" -e LT_TARGET="${LT_TARGET:-}" \
-        -e LT_BUILD_PARALLEL="${LT_BUILD_PARALLEL:-}" \
+        -e LT_BUILD_PARALLEL="${LT_BUILD_PARALLEL:-}" -e LT_CMAKE_EXTRA="${LT_CMAKE_EXTRA:-}" \
         -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
         -v "$REPO:/lt" -w /lt \
         -v "$PREFIX_DIR":"$PREFIX_DIR":ro \

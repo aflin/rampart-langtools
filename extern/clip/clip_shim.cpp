@@ -34,6 +34,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "gguf.h"
+#include "lt_ggml_dl.h"   /* LT_SHARED_GGML: lazy load of the dlopen'd ggml backends */
 
 /* GPU (CUDA) builds only: the arch/driver guard needs the CUDA runtime API. */
 #if defined(LT_ENABLE_GPU) && !defined(__APPLE__)
@@ -83,6 +84,7 @@ static void clip_once_init(void) {
     static std::once_flag once;
     std::call_once(once, []{
         ggml_log_set(clip_ggml_logger, nullptr);
+        lt_ggml_dl_load();     /* LT_SHARED_GGML: the dlopen'd backends (no-op if static) */
 #ifdef __APPLE__
         if (!getenv("RAMPART_METAL_RESIDENCY"))
             setenv("GGML_METAL_NO_RESIDENCY", "1", 1);
@@ -382,7 +384,9 @@ static ggml_backend_t clip_backend_init(int * is_gpu, ggml_type wtype) {
             }
         }
     }
-    return ggml_backend_cpu_init();
+    /* by type, not ggml_backend_cpu_init(): that symbol lives in the CPU backend,
+       which an LT_SHARED_GGML build dlopens rather than links */
+    return ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL);
 }
 
 /* a compute backend of the load-chosen type (GPU weights need GPU compute). */
@@ -392,7 +396,9 @@ static ggml_backend_t clip_backend_of_type(int use_gpu) {
         ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
         if (dev) return ggml_backend_dev_init(dev, NULL);
     }
-    return ggml_backend_cpu_init();
+    /* by type, not ggml_backend_cpu_init(): that symbol lives in the CPU backend,
+       which an LT_SHARED_GGML build dlopens rather than links */
+    return ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL);
 }
 
 #define CLIP_FORK_REFUSAL "rampart-clip: this model was loaded before a fork() and uses " \
