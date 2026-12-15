@@ -51,7 +51,7 @@
      ggml_backend_load_best("hrx",      silent, dir_path);
 --- /dev/null
 +++ b/ggml/src/ggml-rampart-cuda-pick.h
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,141 @@
 +/* ggml-rampart-cuda-pick.h -- rampart-langtools addition (not upstream llama.cpp).
 + *
 + * Which CUDA build of ggml to load.  rampart ships ONE rampart-llamacpp.so /
@@ -146,7 +146,9 @@
 +static int rp_cuda_candidates(const char *base, const char *prefix,
 +                              char out[][PATH_MAX], int max, char *why, size_t whyn) {
 +    int n = 0;
-+    char dir[PATH_MAX], lib[PATH_MAX];
++    /* field widths below are bounded (base %.3900s etc.) so gcc can prove no truncation:
++       a real module path is nowhere near PATH_MAX */
++    char dir[PATH_MAX], lib[PATH_MAX + 32];
 +    struct stat st;
 +    if (why && whyn) why[0] = '\0';
 +    const char *ov = getenv("RAMPART_LLAMACPP_RUNTIME");
@@ -156,16 +158,17 @@
 +            return 0;
 +        }
 +        if (ov[0] == '/') snprintf(dir, sizeof dir, "%s", ov);
-+        else              snprintf(dir, sizeof dir, "%s/%s-%s", base, prefix, ov);
++        else              snprintf(dir, sizeof dir, "%.3900s/%.64s-%.16s", base, prefix, ov);
 +        snprintf(lib, sizeof lib, "%s/libggml-cuda.so", dir);
 +        if (stat(lib, &st) == 0 && max > 0) { snprintf(out[n++], PATH_MAX, "%s", dir); }
-+        else if (why) snprintf(why, whyn, "RAMPART_LLAMACPP_RUNTIME=%s: no %s", ov, lib);
++        /* a diagnostic: fields bounded so it fits the callers' 256-byte buffers */
++        else if (why) snprintf(why, whyn, "RAMPART_LLAMACPP_RUNTIME=%.32s: no %.180s", ov, lib);
 +        return n;
 +    }
 +    /* nothing installed -> don't even touch the driver */
 +    int any = 0;
 +    for (int i = 0; i < RP_CUDA_NBUILDS; i++) {
-+        snprintf(lib, sizeof lib, "%s/%s-%s/libggml-cuda.so", base, prefix, rp_cuda_builds[i].name);
++        snprintf(lib, sizeof lib, "%.3900s/%.64s-%.16s/libggml-cuda.so", base, prefix, rp_cuda_builds[i].name);
 +        if (stat(lib, &st) == 0) { any = 1; break; }
 +    }
 +    if (!any) { if (why) snprintf(why, whyn, "no %s-cuNN/ backend installed", prefix); return 0; }
@@ -176,7 +179,7 @@
 +        return 0;
 +    }
 +    for (int i = 0; i < RP_CUDA_NBUILDS && n < max; i++) {
-+        snprintf(dir, sizeof dir, "%s/%s-%s", base, prefix, rp_cuda_builds[i].name);
++        snprintf(dir, sizeof dir, "%.3900s/%.64s-%.16s", base, prefix, rp_cuda_builds[i].name);
 +        snprintf(lib, sizeof lib, "%s/libggml-cuda.so", dir);
 +        if (stat(lib, &st) != 0) continue;
 +        if (p.driver < rp_cuda_builds[i].min_driver) continue;
