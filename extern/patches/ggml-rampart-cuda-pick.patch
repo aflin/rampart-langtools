@@ -1,0 +1,192 @@
+--- a/ggml/src/ggml-backend-reg.cpp
++++ b/ggml/src/ggml-backend-reg.cpp
+@@ -575,6 +575,38 @@
+     ggml_backend_load_all_from_path(nullptr);
+ }
+ 
++#if defined(__linux__)
++// rampart-langtools: a rampart install keeps llama-server and the CPU backends in
++// modules/llamacpp/ and each CUDA build of the backend in a sibling
++// modules/llamacpp-cuNN/.  ggml only searches the executable's own directory (and
++// the cwd), so a plain llama-server would never see the GPU.  When this executable
++// lives in such a "llamacpp" dir, pick the sibling CUDA backend with the same rule
++// rampart-llamacpp.so uses (driver version + sm.list, ggml-rampart-cuda-pick.h).
++// Returns true when it decided the CUDA question (loaded one, or
++// RAMPART_LLAMACPP_RUNTIME=cpu), so the normal "cuda" search is skipped.
++#include "ggml-rampart-cuda-pick.h"
++static bool ggml_rampart_load_sibling_cuda(bool silent) {
++    std::string exe = path_str(get_executable_path());
++    while (!exe.empty() && exe.back() == '/') exe.pop_back();
++    size_t s = exe.find_last_of('/');
++    if (s == std::string::npos || exe.substr(s + 1) != "llamacpp") return false;
++    std::string base = exe.substr(0, s);
++    char cand[RP_CUDA_NBUILDS][PATH_MAX], why[256];
++    int n = rp_cuda_candidates(base.c_str(), "llamacpp", cand, RP_CUDA_NBUILDS, why, sizeof why);
++    for (int i = 0; i < n; i++) {
++        ggml_backend_reg_t reg = get_reg().load_backend(fs::u8path(std::string(cand[i]) + "/libggml-cuda.so"), silent);
++        if (reg && ggml_backend_reg_dev_count(reg) > 0) {
++            GGML_LOG_INFO("%s: CUDA backend from %s\n", __func__, cand[i]);
++            return true;
++        }
++        if (reg) get_reg().unload_backend(reg, silent);
++    }
++    GGML_LOG_INFO("%s: no CUDA backend used: %s\n", __func__, why[0] ? why : "none fits");
++    const char * ov = getenv("RAMPART_LLAMACPP_RUNTIME");
++    return ov && !strcmp(ov, "cpu");
++}
++#endif
++
+ void ggml_backend_load_all_from_path(const char * dir_path) {
+ #ifdef NDEBUG
+     bool silent = true;
+@@ -586,6 +618,9 @@
+     ggml_backend_load_best("zendnn",   silent, dir_path);  // AMD ZenDNN backend
+     ggml_backend_load_best("zdnn",     silent, dir_path);  // IBM zDNN backend
+     ggml_backend_load_best("cann",     silent, dir_path);
++#if defined(__linux__)
++    if (!(dir_path == nullptr && ggml_rampart_load_sibling_cuda(silent)))  // rampart-langtools
++#endif
+     ggml_backend_load_best("cuda",     silent, dir_path);
+     ggml_backend_load_best("hip",      silent, dir_path);
+     ggml_backend_load_best("hrx",      silent, dir_path);
+--- /dev/null
++++ b/ggml/src/ggml-rampart-cuda-pick.h
+@@ -0,0 +1,138 @@
++/* ggml-rampart-cuda-pick.h -- rampart-langtools addition (not upstream llama.cpp).
++ *
++ * Which CUDA build of ggml to load.  rampart ships ONE rampart-llamacpp.so /
++ * rampart-clip.so and ONE shared llama.cpp core (modules/llamacpp/), plus
++ * optional per-CUDA-runtime backend directories beside it:
++ *
++ *     modules/llamacpp/        libllama, libggml-base, ..., libggml-cpu-<isa>.so, llama-server
++ *     modules/llamacpp-cu13/   libggml-cuda.so + sm.list
++ *     modules/llamacpp-cu12/   (may coexist)
++ *     modules/llamacpp-cu11/
++ *
++ * The rule is rampart-onnx's (onnx_shim.cc, for modules/onnx-cuNN/): probe the
++ * NVIDIA driver through libcuda.so.1 (driver API only -- no CUDA toolkit needed),
++ * and try the newest CUDA runtime the driver supports whose sm.list holds this
++ * GPU's exact compute capability.  A GPU whose architecture a build has no
++ * native kernels for is NOT given that build: ggml's architecture-specific
++ * kernels don't JIT across SM versions, so that would fail mid-graph.  No
++ * candidate -> the caller stays on the CPU backend.
++ *
++ * Used by rampart-llamacpp / rampart-clip (lt_ggml_dl.h) and by llama-server
++ * (ggml-backend-reg.cpp, ggml_backend_load_all_from_path), so the modules and a
++ * plain command-line llama-server make the same choice.  Header-only, C and C++.
++ * Override: RAMPART_LLAMACPP_RUNTIME = cpu | cu11 | cu12 | cu13 | /abs/dir. */
++#ifndef GGML_RAMPART_CUDA_PICK_H
++#define GGML_RAMPART_CUDA_PICK_H
++
++#include <dlfcn.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++
++#ifndef PATH_MAX
++#define PATH_MAX 4096
++#endif
++
++typedef struct {
++    int driver;     /* max CUDA version the driver supports, e.g. 12080, 13000; 0 = no driver */
++    int ndev;       /* devices the driver reports (after cuInit) */
++    int cc;         /* device 0's compute capability as maj*10+min (89, 121); -1 unknown */
++} rp_cuda_probe_t;
++
++/* The CUDA builds rampart ships, newest first, with the lowest driver each needs:
++ * cu13 = CUDA 13.0; cu12 = CUDA 12.8 (its SASS needs a 12.8+ driver); cu11 = CUDA 11.8,
++ * which runs on any 11.x driver (minor-version compatibility). */
++static const struct { const char *name; int min_driver; } rp_cuda_builds[] = {
++    { "cu13", 13000 }, { "cu12", 12080 }, { "cu11", 11000 },
++};
++#define RP_CUDA_NBUILDS ((int)(sizeof rp_cuda_builds / sizeof rp_cuda_builds[0]))
++
++/* Probe the driver.  Returns 1 iff it initializes and reports >= 1 device.  Note
++ * cuInit() initializes the CUDA driver in this process (fork-relevant) -- callers
++ * do this lazily, at first GPU use, never at require()/startup. */
++static int rp_cuda_probe(rp_cuda_probe_t *p) {
++    static void *lib = NULL;
++    p->driver = 0; p->ndev = 0; p->cc = -1;
++    if (!lib) lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
++    if (!lib) return 0;
++    int (*getver)(int *)          = (int (*)(int *)) dlsym(lib, "cuDriverGetVersion");
++    int (*init)(unsigned)         = (int (*)(unsigned)) dlsym(lib, "cuInit");
++    int (*count)(int *)           = (int (*)(int *)) dlsym(lib, "cuDeviceGetCount");
++    int (*devget)(int *, int)     = (int (*)(int *, int)) dlsym(lib, "cuDeviceGet");
++    int (*attr)(int *, int, int)  = (int (*)(int *, int, int)) dlsym(lib, "cuDeviceGetAttribute");
++    if (!getver || getver(&p->driver) != 0) { p->driver = 0; return 0; }
++    /* a driver LIBRARY alone (no GPU, no kernel module) must not count */
++    if (!init || !count || init(0) != 0 || count(&p->ndev) != 0 || p->ndev <= 0) { p->ndev = 0; return 0; }
++    int dev = 0, maj = 0, mn = 0;
++    if (devget && attr && devget(&dev, 0) == 0 &&
++        attr(&maj, /*CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR*/ 75, dev) == 0 &&
++        attr(&mn,  /*CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR*/ 76, dev) == 0)
++        p->cc = maj * 10 + mn;
++    return 1;
++}
++
++/* does dir/sm.list contain cc exactly?  1 yes, 0 no, -1 no list */
++static int rp_cuda_smlist_has(const char *dir, int cc) {
++    char path[PATH_MAX];
++    if (snprintf(path, sizeof path, "%s/sm.list", dir) >= (int) sizeof path) return -1;
++    FILE *f = fopen(path, "r");
++    if (!f) return -1;
++    int v, found = 0;
++    while (fscanf(f, "%d", &v) == 1) if (v == cc) { found = 1; break; }
++    fclose(f);
++    return found;
++}
++
++/* Candidate backend directories "<base>/<prefix>-cuNN", best first: present
++ * (has libggml-cuda.so), driver-compatible, and either listing this GPU in
++ * sm.list or (no sm.list) unknown.  With RAMPART_LLAMACPP_RUNTIME set, just that
++ * one ("cpu" -> none).  Returns the count; `why` gets a one-line explanation. */
++static int rp_cuda_candidates(const char *base, const char *prefix,
++                              char out[][PATH_MAX], int max, char *why, size_t whyn) {
++    int n = 0;
++    char dir[PATH_MAX], lib[PATH_MAX];
++    struct stat st;
++    if (why && whyn) why[0] = '\0';
++    const char *ov = getenv("RAMPART_LLAMACPP_RUNTIME");
++    if (ov && *ov) {
++        if (!strcmp(ov, "cpu")) {
++            if (why) snprintf(why, whyn, "RAMPART_LLAMACPP_RUNTIME=cpu");
++            return 0;
++        }
++        if (ov[0] == '/') snprintf(dir, sizeof dir, "%s", ov);
++        else              snprintf(dir, sizeof dir, "%s/%s-%s", base, prefix, ov);
++        snprintf(lib, sizeof lib, "%s/libggml-cuda.so", dir);
++        if (stat(lib, &st) == 0 && max > 0) { snprintf(out[n++], PATH_MAX, "%s", dir); }
++        else if (why) snprintf(why, whyn, "RAMPART_LLAMACPP_RUNTIME=%s: no %s", ov, lib);
++        return n;
++    }
++    /* nothing installed -> don't even touch the driver */
++    int any = 0;
++    for (int i = 0; i < RP_CUDA_NBUILDS; i++) {
++        snprintf(lib, sizeof lib, "%s/%s-%s/libggml-cuda.so", base, prefix, rp_cuda_builds[i].name);
++        if (stat(lib, &st) == 0) { any = 1; break; }
++    }
++    if (!any) { if (why) snprintf(why, whyn, "no %s-cuNN/ backend installed", prefix); return 0; }
++    rp_cuda_probe_t p;
++    if (!rp_cuda_probe(&p)) {
++        if (why) snprintf(why, whyn, p.driver ? "NVIDIA driver present but no usable GPU"
++                                              : "no NVIDIA driver (libcuda.so.1)");
++        return 0;
++    }
++    for (int i = 0; i < RP_CUDA_NBUILDS && n < max; i++) {
++        snprintf(dir, sizeof dir, "%s/%s-%s", base, prefix, rp_cuda_builds[i].name);
++        snprintf(lib, sizeof lib, "%s/libggml-cuda.so", dir);
++        if (stat(lib, &st) != 0) continue;
++        if (p.driver < rp_cuda_builds[i].min_driver) continue;
++        if (p.cc > 0 && rp_cuda_smlist_has(dir, p.cc) == 0) continue;
++        snprintf(out[n++], PATH_MAX, "%s", dir);
++    }
++    if (!n && why)
++        snprintf(why, whyn, "no installed CUDA backend fits driver CUDA %d.%d / GPU sm_%d",
++                 p.driver / 1000, (p.driver % 1000) / 10, p.cc);
++    return n;
++}
++
++#endif /* GGML_RAMPART_CUDA_PICK_H */

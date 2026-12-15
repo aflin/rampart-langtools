@@ -10,34 +10,58 @@
 | **ggml version** | 1.1.1 |
 | **Source** | https://github.com/ggml-org/llama.cpp |
 
-### Shared llama.cpp: `LT_SHARED_GGML` (2026-12-13)
+### Shared llama.cpp: `LT_SHARED_GGML` (2026-12-13; single module 2026-12-14)
 
 On Linux x86_64/aarch64 llama.cpp is now built the way upstream ships it:
-`BUILD_SHARED_LIBS` + `GGML_BACKEND_DL` + `GGML_CPU_ALL_VARIANTS` (extern/extern.cmake).
-Every library, the dlopen'd backends and `llama-server` go to one directory,
-installed as `modules/llamacpp-<variant>/` beside the modules (like `onnx-cuNN/`):
+`BUILD_SHARED_LIBS` + `GGML_BACKEND_DL` + `GGML_CPU_ALL_VARIANTS` (extern/extern.cmake),
+and there is ONE `rampart-llamacpp.so` and ONE `rampart-clip.so` for CPU and every CUDA
+runtime -- like `rampart-onnx.so` over `onnx-cuNN/`:
 
 ```
-modules/rampart-llamacpp_cu12.so  rampart-clip_cu12.so     (~0.4 MB each: no ggml inside)
-modules/llamacpp-cu12/  libggml-base  libggml  libllama  libllama-common  libmtmd
-                        libggml-cuda.so  libggml-cpu-<isa>.so (x64 .. sapphirerapids)
-                        libllama-server-impl.so  llama-server
+modules/rampart-llamacpp.so  rampart-clip.so      (~0.4 MB each, from the CPU build)
+modules/llamacpp/       libggml-base  libggml  libllama  libllama-common  libmtmd
+                        libggml-cpu-<isa>.so (x64 .. sapphirerapids)
+                        libllama-server-impl.so  llama-server          (the CPU build)
+modules/llamacpp-cu12/  libggml-cuda.so  sm.list                       (a CUDA build)
+modules/llamacpp-cu13/  libggml-cuda.so  sm.list
 ```
 
-- **One copy of the CUDA kernels** per variant, shared by rampart-llamacpp, rampart-clip
-  and llama-server (they map the same `libggml-cuda.so`).  cu12 x86, stripped: 412 MB of
+- **Why one core serves every CUDA build**: with `GGML_BACKEND_DL` the core libraries
+  (libggml, libllama, ...) contain no backend code -- backends are dlopen'd plugins
+  behind ggml's backend ABI.  A cuNN build therefore installs only its
+  `libggml-cuda.so` + `sm.list`; its own modules and core are not built
+  (`EXCLUDE_FROM_ALL`) or installed.  The CPU build installs the modules and the core.
+  Both must come from the same source tree (same ggml backend ABI).
+- **Runtime pick** (`ggml/src/ggml-rampart-cuda-pick.h`, rampart's file, used by
+  `lt_ggml_dl.h` and by llama-server): the same ladder as `onnx_shim.cc` --
+  `RAMPART_LLAMACPP_RUNTIME=cpu|cuNN|/abs/dir` overrides; otherwise each
+  `llamacpp-cuNN/` newest first whose driver floor the driver meets (`cuDriverGetVersion`
+  via libcuda.so.1: cu13 >= 13.0, cu12 >= 12.8, cu11 >= 11.0) and whose `sm.list` holds
+  device 0's compute capability (no list = accepted).  The first that registers >= 1
+  device is kept; the others are unloaded.  No libcuda / no `llamacpp-cuNN/` = CPU, and
+  libcuda is not even opened when no `llamacpp-cuNN/` exists.  `RAMPART_LLAMACPP_DEBUG=1`
+  prints the choice.  `sm.list` (the CUDA build's `-real` archs) replaces the old
+  compiled-in `LT_CUDA_SM_LIST` guard, which the CPU-built module doesn't have.
+- **llama-server** (`modules/llamacpp/llama-server`) gets the same pick through a patch
+  to `ggml_backend_load_all_from_path()` (patches/ggml-rampart-cuda-pick.patch): when
+  the executable's directory is named `llamacpp`, its `../llamacpp-cuNN/` are searched
+  before ggml's own (exe-dir) search.  Linux only; a `GGML_BACKEND_PATH` file is
+  still loaded as well, as upstream does.
+- **One copy of the CUDA kernels** per CUDA runtime, shared by rampart-llamacpp,
+  rampart-clip and llama-server (they map the same `libggml-cuda.so`).  cu12 x86, stripped: 412 MB of
   modules (each carried its own ggml-cuda) -> 239 MB *including* llama-server.  CPU:
   25 MB -> 45 MB (upstream's 15 CPU tiers vs our 4).
 - **CPU tiers are upstream's** (`libggml-cpu-<isa>.so`, picked by ggml's CPUID scorer at
   load); `cmake/ggml-cpu-tiers.cmake` is used only by static builds.  rdev (Westmere, no
   AVX) loads the `sse42` tier.
 - **Backends load lazily** (`extern/llamacpp/wrapper/lt_ggml_dl.h`): ggml has no devices
-  until `ggml_backend_load_all_from_path(<module dir>/llamacpp-<variant>)` runs, and
+  until `lt_ggml_dl_load()` (CUDA pick, then `ggml_backend_load_all_from_path(<module dir>/llamacpp)`) runs, and
   loading the CUDA backend initializes CUDA -- so it runs at the first device query or
   model load (`lt_gpu_backend_kind`, the model loads, the gen shim, clip's once-init),
   never at `require()`, which must stay fork-safe.  The first module there loads them for
   both (one libggml, one registry).  The directory is found with `dladdr`, as
-  `onnx_shim.cc` finds `onnx-cuNN/`.
+  `onnx_shim.cc` finds `onnx-cuNN/`.  The fork guard covers every LT_GGML_DL build
+  (the module can't know at compile time whether CUDA will be used).
 - **No backend may be linked or called directly**: clip used `ggml_backend_cpu_init()`
   (a symbol in the dlopen'd CPU backend); it now uses `ggml_backend_init_by_type(CPU)`,
   which works in both modes.  Our own cudart calls (fork guard, GPU-arch guard) still
@@ -46,8 +70,11 @@ modules/llamacpp-cu12/  libggml-base  libggml  libllama  libllama-common  libmtm
   loses to `LD_LIBRARY_PATH`, and another llama.cpp there (same sonames) would be loaded.
 - **Install empties the directory first**: ggml dlopens *every* `libggml-cpu-*.so` it
   finds, so a tier left by an older install would load against the new libggml-base.
-- llama.cpp hard-codes its output dir to `<build>/bin`; `<build>/llamacpp-<variant>` is a
-  symlink to it, so a build-tree module finds its libs exactly as an installed one does.
+  The install also removes the older per-variant layout (`rampart-llamacpp_<v>.so`,
+  `rampart-clip_<v>.so`, `llamacpp-cpu/`, the unsuffixed selection symlinks); so does
+  rampart-install.js for packages.
+- llama.cpp hard-codes its output dir to `<build>/bin`; `<build>/llamacpp` (CPU build) or
+  `<build>/llamacpp-cuNN` (CUDA build) is a symlink to it, so a build-tree module finds its libs exactly as an installed one does.
 - `-pthread` is added to llama.cpp's link flags: the faiss setup FORCEs
   `CMAKE_THREAD_LIBS_INIT ""`, so from the second configure on `Threads::Threads` is
   empty -- fatal for shared libs/executables on glibc < 2.34.
@@ -57,7 +84,7 @@ modules/llamacpp-cu12/  libggml-base  libggml  libllama  libllama-common  libmtm
 - `GGML_BACKEND_PATH` is unset at `require()` (`lt_ggml_dl_scrub_env()`): ggml's
   `ggml_backend_load_all_from_path()` also loads that file, so another llama.cpp setup's
   value would load its backend into rampart.
-- Licenses for everything in `llamacpp-<variant>/` are listed in rampart's
+- Licenses for everything in `llamacpp/` are listed in rampart's
   `licenses/BUNDLED-LIBRARIES.txt` (llama.cpp, cpp-httplib, Wuffs, miniaudio, xxHash, ...);
   re-check `vendor/` on every upgrade for additions.
 - Static builds (`-DLT_SHARED_GGML=OFF`) are unchanged: 32-bit ARM (no upstream CPU
@@ -377,6 +404,7 @@ extern/patches/ggml-metal-context.patch           ggml_metal_get_tensor_async
 extern/patches/ggml-metal-device.patch            ggml_metal_buffer_{set,get}_tensor  (2 hunks)
 extern/patches/ggml-metal-no-device.patch         ggml_backend_metal_reg: register no device when there is none
 extern/patches/ggml-metal-norm-fusion-order.patch revert a83d68b56: fuse NORM+MUL/ADD only with the norm as src0
+extern/patches/ggml-rampart-cuda-pick.patch       NEW FILE ggml-rampart-cuda-pick.h + llama-server's sibling llamacpp-cuNN/ search
 extern/patches/mtmd-model-alloc.patch             mtmd model load_tensors: NULL weight buffer
 extern/patches/mtmd-no-threadpool.patch           mtmd subcontext: no persistent CPU threadpool (fork)
 ```

@@ -378,7 +378,8 @@ int rp_llamacpp_gpu_forked(void)
 static int lt_gpu_forked(void)
 {
     if (lt_gpu_forked_here()) return 1;
-#if HAVE_CUDA || defined(__APPLE__)
+    /* (LT_GGML_DL: the one shared module may load a CUDA backend at runtime) */
+#if HAVE_CUDA || defined(__APPLE__) || defined(LT_GGML_DL)
     /* ...and the other way round: the parent's GPU may be rampart-clip's */
     int (*clip_forked)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "rp_clip_gpu_forked");
     if (clip_forked && clip_forked()) return 1;

@@ -5,12 +5,19 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
 # LT_SHARED_GGML: build llama.cpp as SHARED libraries with dlopen'd ggml backends
 # (upstream's release layout: BUILD_SHARED_LIBS + GGML_BACKEND_DL + GGML_CPU_ALL_VARIANTS)
-# instead of linking ggml statically into every module.  Everything llama.cpp builds --
-# libggml-base, libggml, libggml-cpu-<isa>.so tiers, libggml-cuda.so, libllama, libmtmd,
-# libllama-common, llama-server -- lands in ONE directory, ${LT_GGML_LIBDIR}, installed
-# as modules/llamacpp-<variant>/ beside the modules (like onnx-cuNN/).  rampart-llamacpp,
-# rampart-clip and llama-server then share one copy of the CUDA kernels, and the CPU ISA
-# tiers are upstream's (cmake/ggml-cpu-tiers.cmake is skipped).  Linux only for now.
+# instead of linking ggml statically into every module.  ONE rampart-llamacpp.so and ONE
+# rampart-clip.so then serve CPU and every CUDA runtime (like rampart-onnx.so):
+#
+#   modules/llamacpp/        the CPU build's llama.cpp: libggml-base, libggml, libllama,
+#                            libllama-common, libmtmd, the libggml-cpu-<isa>.so tiers and
+#                            llama-server.  The modules link it (RPATH $ORIGIN/llamacpp).
+#   modules/llamacpp-cuNN/   a CUDA build's libggml-cuda.so + sm.list -- all a cuNN
+#                            variant contributes.  Picked at runtime (lt_ggml_dl.h,
+#                            ggml-rampart-cuda-pick.h): driver version + sm.list.
+#
+# With runtime-loaded backends the core libraries hold no CUDA code, so the CPU build's
+# core serves every CUDA backend built from the same source.  The CPU ISA tiers are
+# upstream's (cmake/ggml-cpu-tiers.cmake is skipped).  Linux only for now.
 # Default ON for Linux x86_64 / aarch64 (where upstream has runtime CPU variants);
 # 32-bit ARM, macOS, FreeBSD and Windows keep the static build for now.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64")
@@ -22,15 +29,14 @@ option(LT_SHARED_GGML "llama.cpp as shared libs + dlopen'd ggml backends (module
 if(LT_SHARED_GGML AND (APPLE OR WIN32))
   message(FATAL_ERROR "LT_SHARED_GGML is Linux-only so far")
 endif()
-if(SUFFIX)
-  set(LT_GGML_DIR_NAME "llamacpp-${SUFFIX}")
-else()
-  set(LT_GGML_DIR_NAME "llamacpp")
-endif()
+# the core dir the modules link (every build); a GPU build installs only its backend,
+# into LT_GGML_GPU_DIR_NAME
+set(LT_GGML_DIR_NAME "llamacpp")
+set(LT_GGML_GPU_DIR_NAME "llamacpp-${SUFFIX}")
 # llama.cpp writes every library and executable to ${CMAKE_BINARY_DIR}/bin (its top
 # CMakeLists sets the output directories unconditionally), so that IS the directory;
-# a ${LT_GGML_DIR_NAME} -> bin symlink beside the modules makes the build tree look
-# like the install (the modules' RPATH is $ORIGIN/${LT_GGML_DIR_NAME}).
+# a llamacpp -> bin (CPU build) or llamacpp-cuNN -> bin (GPU build) symlink beside the
+# modules makes the build tree look like the install.
 set(LT_GGML_LIBDIR ${CMAKE_BINARY_DIR}/bin)
 # NOTE: LLAMA_CURL is gone -- llama.cpp dropped libcurl for its own vendored
 # cpp-httplib (built from source in extern/llama.cpp/vendor), so there is nothing
@@ -236,7 +242,11 @@ add_subdirectory(${EXTERN_DIR}/llama.cpp ${CMAKE_BINARY_DIR}/extern/llama.cpp EX
 if(LT_SHARED_GGML)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   file(MAKE_DIRECTORY ${LT_GGML_LIBDIR})
-  file(CREATE_LINK bin ${CMAKE_BINARY_DIR}/${LT_GGML_DIR_NAME} SYMBOLIC)
+  if(LT_ENABLE_GPU)
+    file(CREATE_LINK bin ${CMAKE_BINARY_DIR}/${LT_GGML_GPU_DIR_NAME} SYMBOLIC)
+  else()
+    file(CREATE_LINK bin ${CMAKE_BINARY_DIR}/${LT_GGML_DIR_NAME} SYMBOLIC)
+  endif()
   set(CMAKE_BUILD_WITH_INSTALL_RPATH OFF)
   unset(CMAKE_INSTALL_RPATH)
   set(CMAKE_SHARED_LINKER_FLAGS "${_LT_SAVED_SHARED_LDFLAGS}")

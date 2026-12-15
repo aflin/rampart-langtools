@@ -124,7 +124,7 @@ extern "C" int rp_clip_gpu_forked(void) {
 
 static bool clip_gpu_forked(void) {
     if (rp_clip_gpu_forked()) return true;
-#if (defined(CLIP_HAVE_CUDA) || defined(__APPLE__)) && !defined(_MSC_VER)
+#if (defined(CLIP_HAVE_CUDA) || defined(__APPLE__) || defined(LT_GGML_DL)) && !defined(_MSC_VER)
     int (*lc_forked)(void) = (int (*)(void)) dlsym(RTLD_DEFAULT, "rp_llamacpp_gpu_forked");
     if (lc_forked && lc_forked()) return true;
 #endif

@@ -181,14 +181,27 @@ case "$STAGE" in
             install -m 755 "$so" "$PREFIX/modules/"
             strip -S "$PREFIX/modules/$(basename "$so")" 2>/dev/null || true
         done
-        # LT_SHARED_GGML: the shared llama.cpp beside the modules (build/llamacpp-<v> ->
-        # bin).  Replaced whole -- ggml dlopens every libggml-cpu-*.so in it, so no
-        # stale tier may survive (mirrors the CMake install rule).
-        gd="llamacpp${SUFFIX:+-$SUFFIX}"
-        if [ -L "$BUILD/$gd" ] && [ -d "$BUILD/bin" ]; then
-            rm -rf "$PREFIX/modules/$gd"; mkdir -p "$PREFIX/modules/$gd"
-            (cd "$BUILD/bin" && cp -a *.so *.so.* llama-server "$PREFIX/modules/$gd/" 2>/dev/null)
-            find "$PREFIX/modules/$gd" -type f -exec strip -S {} \; 2>/dev/null || true
+        # LT_SHARED_GGML (mirrors the CMake install rules):
+        #  - CPU build (build/llamacpp -> bin): THE unsuffixed rampart-llamacpp.so /
+        #    rampart-clip.so + the shared core modules/llamacpp/, replaced whole --
+        #    ggml dlopens every libggml-cpu-*.so in it, so no stale tier may survive;
+        #  - CUDA build (build/llamacpp-cuNN -> bin): modules/llamacpp-cuNN/ =
+        #    libggml-cuda.so + sm.list, and this variant's old per-variant modules go.
+        if [ -L "$BUILD/llamacpp" ] && [ -d "$BUILD/bin" ]; then
+            for m in rampart-llamacpp rampart-clip; do
+                [ -L "$PREFIX/modules/$m.so" ] && rm -f "$PREFIX/modules/$m.so"
+                [ -f "$BUILD/$m.so" ] && install -m 755 "$BUILD/$m.so" "$PREFIX/modules/" && strip -S "$PREFIX/modules/$m.so" 2>/dev/null
+                rm -f "$PREFIX/modules/$m${SUFFIX:+_$SUFFIX}.so"
+            done
+            rm -rf "$PREFIX/modules/llamacpp" "$PREFIX/modules/llamacpp${SUFFIX:+-$SUFFIX}"; mkdir -p "$PREFIX/modules/llamacpp"
+            (cd "$BUILD/bin" && cp -a *.so *.so.* llama-server "$PREFIX/modules/llamacpp/" 2>/dev/null)
+            find "$PREFIX/modules/llamacpp" -type f -exec strip -S {} \; 2>/dev/null || true
+        elif [ -n "$SUFFIX" ] && [ -L "$BUILD/llamacpp-$SUFFIX" ] && [ -f "$BUILD/bin/libggml-cuda.so" ]; then
+            gd="$PREFIX/modules/llamacpp-$SUFFIX"
+            rm -rf "$gd"; mkdir -p "$gd"
+            install -m 755 "$BUILD/bin/libggml-cuda.so" "$gd/" && strip -S "$gd/libggml-cuda.so" 2>/dev/null
+            [ -f "$BUILD/bin/sm.list" ] && install -m 644 "$BUILD/bin/sm.list" "$gd/"
+            rm -f "$PREFIX/modules/rampart-llamacpp_$SUFFIX.so" "$PREFIX/modules/rampart-clip_$SUFFIX.so"
         fi
         # test scripts (mirror the CMake install(FILES ... test) list, so a graft
         # install matches a home-tier `cmake --install`)

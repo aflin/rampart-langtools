@@ -351,6 +351,11 @@ if(LT_ENABLE_GPU AND NOT APPLE)
     target_compile_definitions(rampart-llamacpp PRIVATE "LT_CUDA_SM_LIST=\"${_lt_sm}\"")
     # rampart-clip uses the SAME ggml (real-arch SASS) -> same guard, same list.
     target_compile_definitions(rampart-clip PRIVATE "LT_CUDA_SM_LIST=\"${_lt_sm}\"")
+    if(LT_SHARED_GGML)
+      # the single shared module has no compiled-in list: it reads the backend dir's
+      # sm.list at runtime (ggml-rampart-cuda-pick.h), as rampart-onnx does for onnx-cuNN/
+      file(WRITE "${LT_GGML_LIBDIR}/sm.list" "${_lt_sm}\n")
+    endif()
 endif()
 
 
@@ -692,6 +697,18 @@ set(LT_RPATH "\$ORIGIN/../lib")
 # umbrella).  Only they get the shared llama.cpp dir; faiss, sentencepiece, onnx and
 # ocr don't use it and keep plain LT_RPATH.
 set(LT_GGML_RPATH "${LT_RPATH}")
+# shared mode: ONE unsuffixed rampart-llamacpp.so / rampart-clip.so (from the CPU build)
+set(LT_GGML_MOD_SUFFIX "${LT_NAME_SUFFIX}")
+if(LT_SHARED_GGML)
+  set(LT_GGML_MOD_SUFFIX "")
+  if(LT_ENABLE_GPU)
+    # a CUDA build contributes only modules/llamacpp-cuNN/ (libggml-cuda.so + sm.list);
+    # the modules and the core come from the CPU build
+    set_target_properties(rampart-llamacpp rampart-clip PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    add_custom_target(lt-ggml-cuda ALL)
+    add_dependencies(lt-ggml-cuda ggml-cuda)
+  endif()
+endif()
 if(LT_SHARED_GGML)
   # + the shared llama.cpp beside the module (modules/llamacpp-<variant>/), as DT_RPATH
   # so it wins over LD_LIBRARY_PATH (see extern/extern.cmake)
@@ -721,7 +738,7 @@ set_target_properties(
     rampart-llamacpp
     PROPERTIES SUFFIX ".so"
     PREFIX ""
-    OUTPUT_NAME "rampart-llamacpp${LT_NAME_SUFFIX}"
+    OUTPUT_NAME "rampart-llamacpp${LT_GGML_MOD_SUFFIX}"
     INSTALL_RPATH "${LT_GGML_RPATH}"
     BUILD_RPATH   "${LT_GGML_RPATH}"
 )
@@ -730,7 +747,7 @@ set_target_properties(
     rampart-clip
     PROPERTIES SUFFIX ".so"
     PREFIX ""
-    OUTPUT_NAME "rampart-clip${LT_NAME_SUFFIX}"
+    OUTPUT_NAME "rampart-clip${LT_GGML_MOD_SUFFIX}"
     INSTALL_RPATH "${LT_GGML_RPATH}"
     BUILD_RPATH   "${LT_GGML_RPATH}"
 )
@@ -919,31 +936,53 @@ else()
   set(LT_MODULE_INSTALL DESTINATION "${RP_PATH}/modules")
 endif()
 
-install(TARGETS rampart-llamacpp ${LT_MODULE_INSTALL})
-if(LT_SHARED_GGML)
-  # the shared llama.cpp: libs, dlopen'd backends and llama-server, as one directory.
-  # Emptied first: ggml dlopens EVERY libggml-cpu-*.so it finds there, so a tier left
-  # over from an older install would load against the new libggml-base.
-  set(_lt_gdir "${RP_PATH}/modules/${LT_GGML_DIR_NAME}")
-  # $ENV{DESTDIR}: install(CODE) paths are not re-rooted for a staged install
-  install(CODE "file(REMOVE_RECURSE \"\$ENV{DESTDIR}${_lt_gdir}\")")
+set(_lt_m "${RP_PATH}/modules")
+if(LT_SHARED_GGML AND LT_ENABLE_GPU)
+  # A CUDA build installs only its backend: modules/llamacpp-cuNN/ = libggml-cuda.so +
+  # sm.list.  Replaced whole, and this variant's leftovers from the older per-variant
+  # layout (rampart-llamacpp_cuNN.so / rampart-clip_cuNN.so) go: they would load a
+  # llamacpp-cuNN/ that no longer holds a full llama.cpp.
+  # ($ENV{DESTDIR}: install(CODE) paths are not re-rooted for a staged install)
+  set(_lt_gdir "${_lt_m}/${LT_GGML_GPU_DIR_NAME}")
+  install(CODE "file(REMOVE_RECURSE \"\$ENV{DESTDIR}${_lt_gdir}\")
+    file(REMOVE \"\$ENV{DESTDIR}${_lt_m}/rampart-llamacpp${LT_NAME_SUFFIX}.so\" \"\$ENV{DESTDIR}${_lt_m}/rampart-clip${LT_NAME_SUFFIX}.so\")")
+  install(FILES ${LT_GGML_LIBDIR}/libggml-cuda.so ${LT_GGML_LIBDIR}/sm.list DESTINATION "${_lt_gdir}")
+  install(CODE "execute_process(COMMAND strip -S \"\$ENV{DESTDIR}${_lt_gdir}/libggml-cuda.so\")")
+elseif(LT_SHARED_GGML)
+  # The CPU build installs THE modules (unsuffixed) and the shared core,
+  # modules/llamacpp/.  The core is emptied first: ggml dlopens EVERY libggml-cpu-*.so
+  # in it, so a tier left over from an older install would load against the new
+  # libggml-base.  Also removed: the older per-variant layout's CPU leftovers
+  # (llamacpp-<suffix>/, rampart-llamacpp<_suffix>.so, rampart-clip<_suffix>.so), and
+  # unsuffixed names that are still the old variant-selecting symlinks.
+  set(_lt_gdir "${_lt_m}/${LT_GGML_DIR_NAME}")
+  install(CODE "file(REMOVE_RECURSE \"\$ENV{DESTDIR}${_lt_gdir}\" \"\$ENV{DESTDIR}${_lt_m}/llamacpp-${SUFFIX}\")
+    file(REMOVE \"\$ENV{DESTDIR}${_lt_m}/rampart-llamacpp${LT_NAME_SUFFIX}.so\" \"\$ENV{DESTDIR}${_lt_m}/rampart-clip${LT_NAME_SUFFIX}.so\")
+    foreach(_l rampart-llamacpp.so rampart-clip.so)
+      if(IS_SYMLINK \"\$ENV{DESTDIR}${_lt_m}/\${_l}\")
+        file(REMOVE \"\$ENV{DESTDIR}${_lt_m}/\${_l}\")
+      endif()
+    endforeach()")
+  install(TARGETS rampart-llamacpp rampart-clip ${LT_MODULE_INSTALL})
   install(DIRECTORY ${LT_GGML_LIBDIR}/ DESTINATION "${_lt_gdir}"
           USE_SOURCE_PERMISSIONS FILES_MATCHING PATTERN "*.so" PATTERN "*.so.*" PATTERN "llama-server")
   install(CODE "file(GLOB _f LIST_DIRECTORIES false \"\$ENV{DESTDIR}${_lt_gdir}/*\")
+    list(APPEND _f \"\$ENV{DESTDIR}${_lt_m}/rampart-llamacpp.so\" \"\$ENV{DESTDIR}${_lt_m}/rampart-clip.so\")
     foreach(_x IN LISTS _f)
       if(NOT IS_SYMLINK \"\${_x}\")
         execute_process(COMMAND strip -S \"\${_x}\")
       endif()
     endforeach()")
+else()
+  install(TARGETS rampart-llamacpp rampart-clip ${LT_MODULE_INSTALL})
+  install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-llamacpp${LT_NAME_SUFFIX}.so\")")
+  install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-clip${LT_NAME_SUFFIX}.so\")")
 endif()
 install(TARGETS rampart-faiss ${LT_MODULE_INSTALL})
 install(TARGETS rampart-sentencepiece ${LT_MODULE_INSTALL})
-install(TARGETS rampart-clip ${LT_MODULE_INSTALL})
 
-install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-llamacpp${LT_NAME_SUFFIX}.so\")")
 install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-faiss${LT_NAME_SUFFIX}.so\")")
 install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-sentencepiece.so\")")
-install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-clip${LT_NAME_SUFFIX}.so\")")
 
 # rampart-models: pure-JS model downloader/locator.  Installed into modules/
 # so `require('rampart-models')` works.
@@ -1144,7 +1183,7 @@ elseif(ONNX_GPU)
                      DESTINATION \"${RP_PATH}/modules/${ONNX_RUNTIME_DIR_NAME}\" FOLLOW_SYMLINK_CHAIN)")
   install(FILES ${ONNX_PROVIDERS_SHARED} ${ONNX_PROVIDERS_CUDA}
           DESTINATION "${RP_PATH}/modules/${ONNX_RUNTIME_DIR_NAME}")
-  install(CODE "file(WRITE \"${RP_PATH}/modules/${ONNX_RUNTIME_DIR_NAME}/sm.list\" \"${ONNX_SM_LIST}\n\")")
+  install(CODE "file(WRITE \"\$ENV{DESTDIR}${RP_PATH}/modules/${ONNX_RUNTIME_DIR_NAME}/sm.list\" \"${ONNX_SM_LIST}\n\")")
   message(STATUS "rampart-langtools: rampart-onnx GPU runtime dir ${ONNX_RUNTIME_DIR_NAME} (sm: ${ONNX_SM_LIST})")
 else()
   message(STATUS "rampart-langtools: rampart-onnx skipped (ONNX Runtime not built)")
