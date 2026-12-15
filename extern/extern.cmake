@@ -28,9 +28,24 @@ elseif(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
 else()
   set(_lt_shared_default OFF)
 endif()
-option(LT_SHARED_GGML "llama.cpp as shared libs + dlopen'd ggml backends (modules/llamacpp-<variant>/)" ${_lt_shared_default})
+option(LT_SHARED_GGML "llama.cpp as shared libs + dlopen'd ggml backends (modules/llamacpp/ + llamacpp-cuNN/)" ${_lt_shared_default})
 if(LT_SHARED_GGML AND APPLE)
   message(FATAL_ERROR "LT_SHARED_GGML is not supported on macOS")
+endif()
+# LT_STATIC_SERVER: where llama.cpp stays static (no LT_SHARED_GGML), also build a
+# statically linked llama-server and install it as modules/llamacpp/llama-server --
+# the same place the shared build puts its llama-server.  It carries its own copy of
+# ggml (~20 MB on macOS); there is no CUDA here, so nothing large is duplicated.
+# macOS and FreeBSD (whose x86 CPU tiers are wired into the server, CMakeLists.txt);
+# 32-bit ARM to follow.
+if(NOT LT_SHARED_GGML AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD"))
+  set(_lt_static_server_default ON)
+else()
+  set(_lt_static_server_default OFF)
+endif()
+option(LT_STATIC_SERVER "static llama.cpp: also build a static llama-server (modules/llamacpp/llama-server)" ${_lt_static_server_default})
+if(LT_STATIC_SERVER AND LT_SHARED_GGML)
+  message(FATAL_ERROR "LT_STATIC_SERVER is for static builds; LT_SHARED_GGML already builds llama-server")
 endif()
 # the core dir the modules link (every build); a GPU build installs only its backend,
 # into LT_GGML_GPU_DIR_NAME
@@ -250,6 +265,13 @@ if(LT_SHARED_GGML)
 else()
   set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
   set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)
+  # tools/ (llama-server) configured only for LT_STATIC_SERVER; EXCLUDE_FROM_ALL, so
+  # only llama-server is built (CMakeLists.txt makes rampart-llamacpp depend on it).
+  # API-only, as in the shared build (see there).
+  set(LLAMA_BUILD_TOOLS  ${LT_STATIC_SERVER} CACHE BOOL "" FORCE)
+  set(LLAMA_BUILD_SERVER ${LT_STATIC_SERVER} CACHE BOOL "" FORCE)
+  set(LLAMA_USE_PREBUILT_UI OFF CACHE BOOL "" FORCE)
+  set(LLAMA_BUILD_UI        OFF CACHE BOOL "" FORCE)
 endif()
 
 add_subdirectory(${EXTERN_DIR}/llama.cpp ${CMAKE_BINARY_DIR}/extern/llama.cpp EXCLUDE_FROM_ALL)

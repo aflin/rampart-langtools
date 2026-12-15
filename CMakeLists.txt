@@ -901,6 +901,30 @@ if(TARGET lt-ggml-cpu-tiers)
     add_dependencies(rampart-llamacpp lt-cpu-tiers-gen)
 endif()
 
+# LT_STATIC_SERVER (extern.cmake): build the static llama-server along with the module
+if(LT_STATIC_SERVER)
+    add_dependencies(rampart-llamacpp llama-server)
+    if(TARGET lt-ggml-cpu-tiers)
+        # x86 (FreeBSD): give the server the same runtime-picked CPU tiers as the
+        # modules.  Added as OBJECTS so they always link and the dispatcher wins over
+        # the libggml-cpu.a baseline that upstream's target still lists; the POST_BUILD
+        # check proves no baseline code was pulled in anyway (see the script).  The
+        # tier objects are generated in this directory: mark them for llama-server's.
+        set_source_files_properties(${LT_GGML_CPU_TIER_SOURCES}
+            TARGET_DIRECTORY llama-server
+            PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+        target_sources(llama-server PRIVATE
+            ${LT_GGML_CPU_TIER_SOURCES} $<TARGET_OBJECTS:lt-ggml-cpu-tiers>)
+        add_dependencies(llama-server lt-cpu-tiers-gen)
+        if(NOT WIN32)
+            add_custom_command(TARGET llama-server POST_BUILD
+                COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check-cpu-tier-exe.sh
+                        $<TARGET_FILE:llama-server> $<TARGET_FILE:ggml-cpu>
+                COMMENT "checking llama-server for baseline ggml-cpu code")
+        endif()
+    endif()
+endif()
+
 # Link with selected libs
 target_link_libraries(rampart-faiss PRIVATE ${FAISS_LIBS})
 
@@ -991,6 +1015,15 @@ else()
   install(TARGETS rampart-llamacpp rampart-clip ${LT_MODULE_INSTALL})
   install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-llamacpp${LT_NAME_SUFFIX}.so\")")
   install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-clip${LT_NAME_SUFFIX}.so\")")
+  if(LT_STATIC_SERVER)
+    # static llama-server, where the shared build puts its own: modules/llamacpp/.
+    # The file is removed first: on macOS, overwriting a binary in place that has
+    # been run keeps a stale code signature ("Killed: 9").
+    set(_lt_srv "${RP_PATH}/modules/${LT_GGML_DIR_NAME}/llama-server")
+    install(CODE "file(REMOVE \"\$ENV{DESTDIR}${_lt_srv}\")")
+    install(PROGRAMS $<TARGET_FILE:llama-server> DESTINATION "${RP_PATH}/modules/${LT_GGML_DIR_NAME}")
+    install(CODE "execute_process(COMMAND strip -x \"\$ENV{DESTDIR}${_lt_srv}\")")
+  endif()
 endif()
 install(TARGETS rampart-faiss ${LT_MODULE_INSTALL})
 install(TARGETS rampart-sentencepiece ${LT_MODULE_INSTALL})
