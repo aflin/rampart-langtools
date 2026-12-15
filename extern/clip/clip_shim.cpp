@@ -100,16 +100,8 @@ extern "C" { int get_thread_num(void); }
 extern "C" { int get_thread_num(void) __attribute__((weak)); }
 #endif
 static int cur_thread_num(void) { return get_thread_num ? get_thread_num() : 0; }
-#ifdef _MSC_VER
-/* the native-Windows GPU engine builds this with MSVC (cmake/windows/gpu-engine);
-   rampart cannot fork there, so the fork checks below find nothing */
-#include <process.h>
-typedef int pid_t;
-#define getpid _getpid
-#else
 #include <unistd.h>   /* getpid */
 #include <dlfcn.h>    /* rampart-llamacpp's fork flag: see clip_gpu_forked */
-#endif
 
 /* The post-fork refusal for NEW loads, as in rampart-llamacpp: g_gpu_pid is the
  * process in which this module's ggml first initialized a GPU runtime (device
@@ -124,7 +116,7 @@ extern "C" int rp_clip_gpu_forked(void) {
 
 static bool clip_gpu_forked(void) {
     if (rp_clip_gpu_forked()) return true;
-#if (defined(CLIP_HAVE_CUDA) || defined(__APPLE__) || defined(LT_GGML_DL)) && !defined(_MSC_VER)
+#if (defined(CLIP_HAVE_CUDA) || defined(__APPLE__) || defined(LT_GGML_DL))
     int (*lc_forked)(void) = (int (*)(void)) dlsym(RTLD_DEFAULT, "rp_llamacpp_gpu_forked");
     if (lc_forked && lc_forked()) return true;
 #endif

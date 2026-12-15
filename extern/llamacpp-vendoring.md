@@ -12,7 +12,7 @@
 
 ### Shared llama.cpp: `LT_SHARED_GGML` (2026-12-13; single module 2026-12-14)
 
-On Linux x86_64/aarch64 llama.cpp is now built the way upstream ships it:
+On Linux x86_64/aarch64 (and Windows x86_64, see below) llama.cpp is now built the way upstream ships it:
 `BUILD_SHARED_LIBS` + `GGML_BACKEND_DL` + `GGML_CPU_ALL_VARIANTS` (extern/extern.cmake),
 and there is ONE `rampart-llamacpp.so` and ONE `rampart-clip.so` for CPU and every CUDA
 runtime -- like `rampart-onnx.so` over `onnx-cuNN/`:
@@ -45,7 +45,7 @@ modules/llamacpp-cu13/  libggml-cuda.so  sm.list
 - **llama-server** (`modules/llamacpp/llama-server`) gets the same pick through a patch
   to `ggml_backend_load_all_from_path()` (patches/ggml-rampart-cuda-pick.patch): when
   the executable's directory is named `llamacpp`, its `../llamacpp-cuNN/` are searched
-  before ggml's own (exe-dir) search.  Linux only; a `GGML_BACKEND_PATH` file is
+  before ggml's own (exe-dir) search.  Linux and Windows; a `GGML_BACKEND_PATH` file is
   still loaded as well, as upstream does.
 - **One copy of the CUDA kernels** per CUDA runtime, shared by rampart-llamacpp,
   rampart-clip and llama-server (they map the same `libggml-cuda.so`).  cu12 x86, stripped: 412 MB of
@@ -88,7 +88,47 @@ modules/llamacpp-cu13/  libggml-cuda.so  sm.list
   `licenses/BUNDLED-LIBRARIES.txt` (llama.cpp, cpp-httplib, Wuffs, miniaudio, xxHash, ...);
   re-check `vendor/` on every upgrade for additions.
 - Static builds (`-DLT_SHARED_GGML=OFF`) are unchanged: 32-bit ARM (no upstream CPU
-  variants), macOS, FreeBSD and Windows still use them.
+  variants), macOS and FreeBSD still use them.
+- **Windows x86_64 has the same layout and the same single module** (2026-12-15):
+
+  ```
+  modules/rampart-llamacpp.so  rampart-clip.so      (the CPU build, llvm-mingw)
+  modules/llamacpp/       ggml-base.dll ggml.dll llama.dll llama-common.dll mtmd.dll
+                          ggml-cpu-<isa>.dll (x64 .. sapphirerapids, zen4)
+                          llama-server-impl.dll  llama-server.exe
+                          libc++.dll  libunwind.dll                    (the CPU build)
+  modules/llamacpp-cu13/  ggml-cuda.dll  sm.list         (a CUDA build: MSVC + nvcc)
+  ```
+
+  - **The CUDA backend is built with MSVC, the core with llvm-mingw.**  CUDA on Windows
+    compiles only with MSVC; but a ggml backend talks to the core through C alone
+    (`ggml-backend-impl.h`; `ggml-cuda.dll` imports 50 `ggml_*` functions from
+    `ggml-base.dll`, by that DLL name, and gets the one already in the process), and both
+    compilers use the UCRT.  So a CUDA build (`cmake/windows/gpu.cmake` ->
+    `cmake/windows/gpu-engine`) builds only `ggml-cuda.dll` -- and the faiss engine --
+    and writes `sm.list`.  The DLLs therefore have upstream's MSVC names, without a `lib`
+    prefix (`CMAKE_SHARED_LIBRARY_PREFIX ""` around the llama.cpp subdirectory), which is
+    also what ggml's backend search expects on Windows.
+  - **C++ runtime.**  The llama.cpp DLLs and llama-server pass C++ objects between each
+    other, so they use the toolchain's `libc++.dll` / `libunwind.dll`, shipped beside
+    them.  The modules are linked `-static` like every rampart module (their own libc++
+    inside), so they do not use `llama-common.dll`: `lt-llama-common` (extern.cmake) is
+    the same sources as a static library, and the modules reach the DLLs through the C
+    API only (plus a few plain C++ functions of `llama.dll`).
+  - **No RPATH.**  The modules delay-load `llama.dll`, `ggml.dll`, `ggml-base.dll` and
+    `mtmd.dll`; `lt_ggml_dl_open()` (`lt_ggml_dl.h`) loads them by path from
+    `<module dir>\llamacpp` at `require()`, which touches no backend.  The build tree's
+    `llamacpp` is a directory junction to `bin` (a symlink would need a privilege).
+  - **The pick** is the same code (`ggml-rampart-cuda-pick.h`): `nvcuda.dll` for the
+    driver probe, and `rp_cuda_preload()` loads `ggml-cuda.dll` so that the CUDA runtime
+    it imports (cudart, cublas: the toolkit's, not shipped) is found on `PATH` or through
+    the toolkit's `CUDA_PATH_V<major>_<minor>` variables.  A backend whose runtime is not
+    installed is skipped -- the next candidate, or the CPU.  llama-server.exe gets it
+    through the same patch to `ggml_backend_load_all_from_path()`.
+  - The earlier Windows layouts (an MSVC-built `langtools-engine-cuNN.dll` holding
+    llama.cpp, then a full MSVC llama.cpp per CUDA flavor with `rampart-llamacpp_cuNN.so`)
+    are gone; the installs remove their files.  `rampart-faiss_cuNN.so` +
+    `langtools-faiss-cuNN.dll` are unchanged.
 
 ### b12826 -> b13258 (2026-12-13): stb replaced by Wuffs; one shim fix
 

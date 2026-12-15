@@ -158,8 +158,12 @@ if(LT_SHARED_GGML)
   # libllama.so, libmtmd.so, libggml.so, libggml-base.so in ${LT_GGML_LIBDIR}.  No
   # backend is linked: ggml dlopens libggml-cpu-<isa>.so / libggml-cuda.so from that
   # directory at runtime (lt_ggml_dl.h).  libllama-common-base stays a static archive.
+  set(_lt_llama_common llama-common)
+  if(WIN32)
+    set(_lt_llama_common lt-llama-common)   # static: see extern/extern.cmake
+  endif()
   set(_lt_llama_shared
-      llama-common
+      ${_lt_llama_common}
       ${CMAKE_CURRENT_BINARY_DIR}/extern/llama.cpp/common/libllama-common-base.a
       llama ggml ggml-base)
   foreach(_v LIBS LLAMA_LIBS)
@@ -714,10 +718,19 @@ if(LT_SHARED_GGML)
   # so it wins over LD_LIBRARY_PATH (see extern/extern.cmake)
   set(LT_GGML_RPATH "\$ORIGIN/${LT_GGML_DIR_NAME}:\$ORIGIN/../lib")
   foreach(_m rampart-langtools rampart-llamacpp rampart-clip)
-    target_link_options(${_m} PRIVATE "-Wl,--disable-new-dtags")
+    if(WIN32)
+      # no RPATH: the DLLs are delay-loaded, and loaded by path from modules\llamacpp
+      # at require() (lt_ggml_dl_open, lt_ggml_dl.h)
+      target_link_libraries(${_m} PRIVATE delayimp)
+      foreach(_d llama mtmd ggml ggml-base)
+        target_link_options(${_m} PRIVATE -Wl,--delayload=${_d}.dll)
+      endforeach()
+    else()
+      target_link_options(${_m} PRIVATE "-Wl,--disable-new-dtags")
     # the build tree mirrors the install (llamacpp-<variant> -> bin), so the build-tree
     # module can carry the install RPATH as is: no build paths, graft-installable
-    set_target_properties(${_m} PROPERTIES BUILD_WITH_INSTALL_RPATH ON)
+      set_target_properties(${_m} PROPERTIES BUILD_WITH_INSTALL_RPATH ON)
+    endif()
     target_compile_definitions(${_m} PRIVATE LT_GGML_DL=1 "LT_GGML_DIR_NAME=\"${LT_GGML_DIR_NAME}\"")
     # the backends are not link dependencies (dlopen'd): build them, and the server,
     # whenever a module is built so the directory is always complete
@@ -965,7 +978,8 @@ elseif(LT_SHARED_GGML)
     endforeach()")
   install(TARGETS rampart-llamacpp rampart-clip ${LT_MODULE_INSTALL})
   install(DIRECTORY ${LT_GGML_LIBDIR}/ DESTINATION "${_lt_gdir}"
-          USE_SOURCE_PERMISSIONS FILES_MATCHING PATTERN "*.so" PATTERN "*.so.*" PATTERN "llama-server")
+          USE_SOURCE_PERMISSIONS FILES_MATCHING PATTERN "*.so" PATTERN "*.so.*" PATTERN "llama-server"
+          PATTERN "*.dll" PATTERN "*.exe")   # (Windows)
   install(CODE "file(GLOB _f LIST_DIRECTORIES false \"\$ENV{DESTDIR}${_lt_gdir}/*\")
     list(APPEND _f \"\$ENV{DESTDIR}${_lt_m}/rampart-llamacpp.so\" \"\$ENV{DESTDIR}${_lt_m}/rampart-clip.so\")
     foreach(_x IN LISTS _f)

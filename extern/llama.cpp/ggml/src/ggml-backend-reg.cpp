@@ -575,7 +575,7 @@ void ggml_backend_load_all() {
     ggml_backend_load_all_from_path(nullptr);
 }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
 // rampart-langtools: a rampart install keeps llama-server and the CPU backends in
 // modules/llamacpp/ and each CUDA build of the backend in a sibling
 // modules/llamacpp-cuNN/.  ggml only searches the executable's own directory (and
@@ -587,14 +587,22 @@ void ggml_backend_load_all() {
 #include "ggml-rampart-cuda-pick.h"
 static bool ggml_rampart_load_sibling_cuda(bool silent) {
     std::string exe = path_str(get_executable_path());
-    while (!exe.empty() && exe.back() == '/') exe.pop_back();
-    size_t s = exe.find_last_of('/');
+    // (Windows: backslashes, and the backend needs its CUDA runtime DLLs found)
+    while (!exe.empty() && (exe.back() == '/' || exe.back() == '\\')) exe.pop_back();
+    size_t s = exe.find_last_of("/\\");
     if (s == std::string::npos || exe.substr(s + 1) != "llamacpp") return false;
     std::string base = exe.substr(0, s);
     char cand[RP_CUDA_NBUILDS][PATH_MAX], why[256];
     int n = rp_cuda_candidates(base.c_str(), "llamacpp", cand, RP_CUDA_NBUILDS, why, sizeof why);
     for (int i = 0; i < n; i++) {
-        ggml_backend_reg_t reg = get_reg().load_backend(fs::u8path(std::string(cand[i]) + "/libggml-cuda.so"), silent);
+#ifdef _WIN32
+        HMODULE pre = rp_cuda_preload(cand[i]);
+        if (!pre) continue;
+#endif
+        ggml_backend_reg_t reg = get_reg().load_backend(fs::u8path(std::string(cand[i]) + "/" RP_CUDA_LIBNAME), silent);
+#ifdef _WIN32
+        FreeLibrary(pre);   // the registry holds its own reference
+#endif
         if (reg && ggml_backend_reg_dev_count(reg) > 0) {
             GGML_LOG_INFO("%s: CUDA backend from %s\n", __func__, cand[i]);
             return true;
@@ -618,7 +626,7 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("zendnn",   silent, dir_path);  // AMD ZenDNN backend
     ggml_backend_load_best("zdnn",     silent, dir_path);  // IBM zDNN backend
     ggml_backend_load_best("cann",     silent, dir_path);
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     if (!(dir_path == nullptr && ggml_rampart_load_sibling_cuda(silent)))  // rampart-langtools
 #endif
     ggml_backend_load_best("cuda",     silent, dir_path);

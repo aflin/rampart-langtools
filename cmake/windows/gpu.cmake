@@ -4,19 +4,25 @@
 #   cmake -S . -B build-win-cu12 -G Ninja -DLT_ENABLE_GPU=1 -DSUFFIX=cu12 \
 #         -DRP_PATH=C:/src/rampart/build-win
 #
-# Builds rampart-llamacpp_<flavor>.so, rampart-clip_<flavor>.so and
-# rampart-faiss_<flavor>.so (the CPU flavor, a separate build, provides
-# everything else).  Their CUDA code is in engine DLLs, langtools-engine-<flavor>.dll
-# (llama.cpp) and langtools-faiss-<flavor>.dll (faiss), built with MSVC
-# and nvcc (cmake/windows/gpu-engine) -- on Windows CUDA works only with MSVC --
-# while the modules themselves are built with llvm-mingw like all of rampart
-# and use the engine through C (see gpu-engine/CMakeLists.txt).
+# Builds what a CUDA runtime adds to the CPU flavor (a separate build, which
+# provides the modules and modules/llamacpp/, the llama.cpp DLLs), as on Linux:
+#
+#   modules/llamacpp-<flavor>/     ggml-cuda.dll + sm.list: ggml's CUDA backend,
+#       which rampart-llamacpp.so, rampart-clip.so and llama-server.exe load at
+#       run time when the driver and the GPU fit (lt_ggml_dl.h,
+#       ggml-rampart-cuda-pick.h)
+#   modules/rampart-faiss_<flavor>.so, modules/langtools-faiss-<flavor>.dll
+#       faiss with its GPU indexes
+#
+# The CUDA code is built with MSVC and nvcc (cmake/windows/gpu-engine) -- on
+# Windows CUDA works only with MSVC; rampart-faiss_<flavor>.so with llvm-mingw
+# like all of rampart.  Build the CPU flavor from the same source tree.
 #
 # Needs: Visual Studio 2022 (Build Tools will do) with the C++ tools, and the
 # flavor's CUDA toolkit (default: the newest v12.x / v13.x installed;
-# LT_CUDA_ROOT to choose).  At run time the engine needs that CUDA's runtime
-# DLLs (cudart, cublas, cublasLt) -- on PATH where the toolkit or the CUDA
-# runtime is installed -- and the Visual C++ redistributable.
+# LT_CUDA_ROOT to choose).  At run time the DLLs need that CUDA's runtime DLLs
+# (cudart, cublas, cublasLt) -- found on PATH or through the toolkit's
+# CUDA_PATH_V<major>_<minor> variables -- and the Visual C++ redistributable.
 #
 # CMAKE_CUDA_ARCHITECTURES defaults to the Linux ovens' x86_64 lists
 # (docker/build-in-oven.sh); set it to e.g. "89-real" to build just one GPU's
@@ -48,7 +54,7 @@ endif()
 if(NOT CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES "${_lt_arch_default}")
 endif()
-# the -real archs: what the GPU guard accepts (as CMakeLists.txt computes it)
+# the -real archs: sm.list, the GPUs this build has kernels for (as CMakeLists.txt computes it)
 set(LT_CUDA_SM_LIST "")
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   if(_a MATCHES "^([0-9]+)(-real)?$")
@@ -87,10 +93,13 @@ set \"PATH=${_cuda_bin};%PATH%\"\r
 
 # ---- the engine (ExternalProject) ----------------------------------------
 include(ExternalProject)
-set(_eng_name langtools-engine-${SUFFIX})
 set(_eng_dir  ${CMAKE_BINARY_DIR}/engine)
-set(LT_ENGINE_DLL ${_eng_dir}/${_eng_name}.dll)
-set(LT_ENGINE_LIB ${_eng_dir}/${_eng_name}.lib)
+# this CUDA runtime's backend directory: modules/llamacpp-<flavor>/ when installed,
+# and the same name in the build tree
+set(LT_GGML_GPU_DIR_NAME llamacpp-${SUFFIX})
+set(LT_GGML_CUDA_DLL ${_eng_dir}/bin/ggml-cuda.dll)
+set(_lt_gpu_dir ${CMAKE_BINARY_DIR}/${LT_GGML_GPU_DIR_NAME})
+file(WRITE ${_lt_gpu_dir}/sm.list "${LT_CUDA_SM_LIST}\n")
 set(LT_FAISS_ENGINE_DLL ${_eng_dir}/langtools-faiss-${SUFFIX}.dll)
 set(LT_FAISS_ENGINE_LIB ${_eng_dir}/langtools-faiss-${SUFFIX}.lib)
 string(REPLACE ";" "|" _archs "${CMAKE_CUDA_ARCHITECTURES}")
@@ -107,50 +116,29 @@ ExternalProject_Add(lt_engine_ep
                       -DCMAKE_CUDA_ARCHITECTURES=${_archs}
                       -DLT_SRC=${CMAKE_CURRENT_SOURCE_DIR}
                       -DLT_FLAVOR=${SUFFIX}
-                      "-DLT_CUDA_SM_LIST=${LT_CUDA_SM_LIST}"
                       -DLT_OPENBLAS_DEF=${LT_OPENBLAS_DIR}/lib/libopenblas.def
     BUILD_COMMAND     ${_msvc_env} ${CMAKE_COMMAND} --build <BINARY_DIR>
     BUILD_ALWAYS      ON          # its own Ninja decides what is out of date
     INSTALL_COMMAND   ""
-    BUILD_BYPRODUCTS  ${LT_ENGINE_DLL} ${LT_ENGINE_LIB} ${LT_FAISS_ENGINE_DLL} ${LT_FAISS_ENGINE_LIB}
+    BUILD_BYPRODUCTS  ${LT_GGML_CUDA_DLL} ${LT_FAISS_ENGINE_DLL} ${LT_FAISS_ENGINE_LIB}
     USES_TERMINAL_BUILD ON
 )
-# beside the modules in the build tree too, so the tests can load them there
+# in the build tree too, laid out as installed, so the tests can load them there
 add_custom_target(lt_engine_copy ALL
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${LT_ENGINE_DLL} ${LT_FAISS_ENGINE_DLL} ${CMAKE_BINARY_DIR}
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${LT_FAISS_ENGINE_DLL} ${CMAKE_BINARY_DIR}
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${LT_GGML_CUDA_DLL} ${_lt_gpu_dir}
     DEPENDS lt_engine_ep)
 
-# ---- the modules (llvm-mingw) --------------------------------------------
+# ---- rampart-faiss_<flavor>.so (llvm-mingw) --------------------------------
+# (rampart-faiss.c includes llama.cpp's headers for types only)
 set(_lt_gpu_inc
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/extern/llama.cpp/include
     ${CMAKE_CURRENT_SOURCE_DIR}/extern/llama.cpp/ggml/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/extern/llama.cpp/tools/mtmd
     ${CMAKE_CURRENT_SOURCE_DIR}/extern/llamacpp/wrapper
-    ${CMAKE_CURRENT_SOURCE_DIR}/extern/clip
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/windows/gpu-engine
 )
 set(_lt_load ${CMAKE_CURRENT_SOURCE_DIR}/cmake/windows/gpu-engine/lt_engine_load.c)
-add_library(rampart-llamacpp SHARED rampart-llamacpp.c rp-chunker.c rp-embed-cache.c ${_lt_load})
-add_library(rampart-clip     SHARED rampart-clip.c ${_lt_load})
-foreach(_m rampart-llamacpp rampart-clip)
-  lt_win_module(${_m})
-  target_include_directories(${_m} PRIVATE ${_lt_gpu_inc})
-  target_compile_definitions(${_m} PRIVATE
-      LT_ENABLE_GPU=1 "LT_CUDA_SM_LIST=\"${LT_CUDA_SM_LIST}\""
-      "LT_ENGINE_DLL=\"${_eng_name}.dll\"" LT_CUDA_MAJOR=${_cuda_major})
-  target_compile_options(${_m} PRIVATE -Wall -O3)
-  # delay-loaded: duk_open_module loads it first (lt_engine_load.c), so that a
-  # missing CUDA runtime is an error message rather than a failed require()
-  target_link_libraries(${_m} PRIVATE ${LT_ENGINE_LIB} delayimp)
-  target_link_options(${_m} PRIVATE -Wl,--delayload=${_eng_name}.dll)
-  add_dependencies(${_m} lt_engine_ep)
-  set_target_properties(${_m} PROPERTIES PREFIX "" SUFFIX ".so" OUTPUT_NAME "${_m}_${SUFFIX}")
-  install(TARGETS ${_m}
-          RUNTIME DESTINATION "${RP_PATH}/modules"
-          ARCHIVE DESTINATION lib COMPONENT lt_implibs EXCLUDE_FROM_ALL)
-  install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/${_m}_${SUFFIX}.so\")")
-endforeach()
 # faiss: rampart-faiss.c alone, over the faiss engine's C API
 add_library(rampart-faiss SHARED rampart-faiss.c ${_lt_load})
 lt_win_module(rampart-faiss)
@@ -170,4 +158,13 @@ install(TARGETS rampart-faiss
         ARCHIVE DESTINATION lib COMPONENT lt_implibs EXCLUDE_FROM_ALL)
 install(CODE "execute_process(COMMAND strip -S \"${RP_PATH}/modules/rampart-faiss_${SUFFIX}.so\")")
 
-install(FILES ${LT_ENGINE_DLL} ${LT_FAISS_ENGINE_DLL} DESTINATION "${RP_PATH}/modules")
+install(FILES ${LT_FAISS_ENGINE_DLL} DESTINATION "${RP_PATH}/modules")
+# This CUDA runtime's backend directory, replaced whole.  Also removed: what the
+# earlier per-flavor layouts left (rampart-llamacpp_<flavor>.so,
+# rampart-clip_<flavor>.so, langtools-engine-<flavor>.dll), which would load a
+# llamacpp-<flavor>/ that no longer holds a full llama.cpp.
+set(_lt_m "${RP_PATH}/modules")
+install(CODE "file(REMOVE_RECURSE \"${_lt_m}/${LT_GGML_GPU_DIR_NAME}\")
+  file(REMOVE \"${_lt_m}/rampart-llamacpp_${SUFFIX}.so\" \"${_lt_m}/rampart-clip_${SUFFIX}.so\"
+              \"${_lt_m}/langtools-engine-${SUFFIX}.dll\")")
+install(FILES ${LT_GGML_CUDA_DLL} ${_lt_gpu_dir}/sm.list DESTINATION "${_lt_m}/${LT_GGML_GPU_DIR_NAME}")

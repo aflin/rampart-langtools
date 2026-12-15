@@ -17,17 +17,20 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 #
 # With runtime-loaded backends the core libraries hold no CUDA code, so the CPU build's
 # core serves every CUDA backend built from the same source.  The CPU ISA tiers are
-# upstream's (cmake/ggml-cpu-tiers.cmake is skipped).  Linux only for now.
-# Default ON for Linux x86_64 / aarch64 (where upstream has runtime CPU variants);
-# 32-bit ARM, macOS, FreeBSD and Windows keep the static build for now.
+# upstream's (cmake/ggml-cpu-tiers.cmake is skipped).
+# Default ON for Linux x86_64 / aarch64 (where upstream has runtime CPU variants) and
+# for Windows x86_64 (llvm-mingw; there the CUDA backend alone is built with MSVC, see
+# cmake/windows/gpu.cmake); 32-bit ARM, macOS and FreeBSD keep the static build for now.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64")
+  set(_lt_shared_default ON)
+elseif(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
   set(_lt_shared_default ON)
 else()
   set(_lt_shared_default OFF)
 endif()
 option(LT_SHARED_GGML "llama.cpp as shared libs + dlopen'd ggml backends (modules/llamacpp-<variant>/)" ${_lt_shared_default})
-if(LT_SHARED_GGML AND (APPLE OR WIN32))
-  message(FATAL_ERROR "LT_SHARED_GGML is Linux-only so far")
+if(LT_SHARED_GGML AND APPLE)
+  message(FATAL_ERROR "LT_SHARED_GGML is not supported on macOS")
 endif()
 # the core dir the modules link (every build); a GPU build installs only its backend,
 # into LT_GGML_GPU_DIR_NAME
@@ -222,6 +225,17 @@ if(LT_SHARED_GGML)
   set(_LT_SAVED_SHARED_LDFLAGS "${CMAKE_SHARED_LINKER_FLAGS}")
   set(_LT_SAVED_MODULE_LDFLAGS "${CMAKE_MODULE_LINKER_FLAGS}")
   set(_LT_SAVED_EXE_LDFLAGS    "${CMAKE_EXE_LINKER_FLAGS}")
+  if(WIN32)
+    # PE: no RPATH (a DLL finds its neighbours in its own directory when it is loaded
+    # by path, see lt_ggml_dl.h).  The DLLs get upstream's MSVC names -- llama.dll,
+    # ggml-base.dll, ggml-cpu-<isa>.dll, not lib*.dll: ggml looks for its backends as
+    # ggml-*.dll on Windows, and the MSVC-built ggml-cuda.dll of a CUDA build
+    # (cmake/windows/gpu-engine) imports "ggml-base.dll" by that name.
+    set(_LT_SAVED_SHLIB_PREFIX "${CMAKE_SHARED_LIBRARY_PREFIX}")
+    set(_LT_SAVED_SHMOD_PREFIX "${CMAKE_SHARED_MODULE_PREFIX}")
+    set(CMAKE_SHARED_LIBRARY_PREFIX "")
+    set(CMAKE_SHARED_MODULE_PREFIX "")
+  else()
   set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
   set(CMAKE_INSTALL_RPATH "\$ORIGIN")
   # -pthread explicitly: the faiss setup below FORCEs CMAKE_THREAD_LIBS_INIT "" into the
@@ -231,6 +245,7 @@ if(LT_SHARED_GGML)
   set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--disable-new-dtags -pthread")
   set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,--disable-new-dtags -pthread")
   set(CMAKE_EXE_LINKER_FLAGS    "${CMAKE_EXE_LINKER_FLAGS} -Wl,--disable-new-dtags -pthread")
+  endif()
   message(STATUS "rampart-langtools: shared llama.cpp + dlopen'd ggml backends -> ${LT_GGML_LIBDIR}")
 else()
   set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
@@ -242,7 +257,48 @@ add_subdirectory(${EXTERN_DIR}/llama.cpp ${CMAKE_BINARY_DIR}/extern/llama.cpp EX
 if(LT_SHARED_GGML)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   file(MAKE_DIRECTORY ${LT_GGML_LIBDIR})
-  if(LT_ENABLE_GPU)
+  if(WIN32)
+    # no symlink: ${CMAKE_BINARY_DIR}/llamacpp is a copy of bin, kept by the
+    # lt_ggml_dir target (CMakeLists.txt)
+    set(CMAKE_SHARED_LIBRARY_PREFIX "${_LT_SAVED_SHLIB_PREFIX}")
+    set(CMAKE_SHARED_MODULE_PREFIX "${_LT_SAVED_SHMOD_PREFIX}")
+    # the directory in the build tree, as a junction (needs no privilege, unlike a
+    # symlink): ${CMAKE_BINARY_DIR}/llamacpp -> bin
+    if(NOT LT_ENABLE_GPU AND NOT EXISTS ${CMAKE_BINARY_DIR}/${LT_GGML_DIR_NAME})
+      file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}/${LT_GGML_DIR_NAME}" _lt_jn)
+      file(TO_NATIVE_PATH "${LT_GGML_LIBDIR}" _lt_jt)
+      execute_process(COMMAND cmd /c mklink /J "${_lt_jn}" "${_lt_jt}" OUTPUT_QUIET)
+    endif()
+    # The llama.cpp DLLs and llama-server use the toolchain's C++ runtime as DLLs
+    # (C++ objects cross between them, so they must share one): shipped beside them.
+    get_filename_component(_lt_tc_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    foreach(_d libc++.dll libunwind.dll)
+      find_file(LT_RT_${_d} ${_d} PATHS "${_lt_tc_bin}/../x86_64-w64-mingw32/bin" "${_lt_tc_bin}" NO_DEFAULT_PATH REQUIRED)
+      file(COPY "${LT_RT_${_d}}" DESTINATION ${LT_GGML_LIBDIR})
+    endforeach()
+    # The modules are linked -static (their own C++ runtime inside, as every rampart
+    # module), so they do not take llama-common.dll, whose interface is C++ objects of
+    # the DLLs' runtime: they link the same sources as a static library and call the
+    # DLLs through the C API only (llama.h, ggml*.h, mtmd*.h).
+    get_target_property(_lc_src llama-common SOURCES)
+    get_target_property(_lc_dir llama-common SOURCE_DIR)
+    set(_lc_abs "")
+    foreach(_s IN LISTS _lc_src)
+      if(IS_ABSOLUTE "${_s}")
+        list(APPEND _lc_abs "${_s}")
+      else()
+        list(APPEND _lc_abs "${_lc_dir}/${_s}")
+      endif()
+    endforeach()
+    add_library(lt-llama-common STATIC EXCLUDE_FROM_ALL ${_lc_abs})
+    target_include_directories(lt-llama-common PRIVATE $<TARGET_PROPERTY:llama-common,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(lt-llama-common PRIVATE $<TARGET_PROPERTY:llama-common,COMPILE_DEFINITIONS>)
+    target_compile_options(lt-llama-common PRIVATE -w)
+    target_compile_features(lt-llama-common PRIVATE cxx_std_17)
+    get_target_property(_lc_libs llama-common LINK_LIBRARIES)
+    list(REMOVE_ITEM _lc_libs Threads::Threads)   # imported in llama.cpp's scope; the modules link pthread
+    target_link_libraries(lt-llama-common PRIVATE ${_lc_libs})
+  elseif(LT_ENABLE_GPU)
     file(CREATE_LINK bin ${CMAKE_BINARY_DIR}/${LT_GGML_GPU_DIR_NAME} SYMBOLIC)
   else()
     file(CREATE_LINK bin ${CMAKE_BINARY_DIR}/${LT_GGML_DIR_NAME} SYMBOLIC)

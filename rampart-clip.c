@@ -32,42 +32,6 @@
 #include "rp-utf8.h"       /* lt_utf8: CESU-8 from JS strings -> UTF-8 */
 #include "clip_shim.h"
 #include "lt_ggml_dl.h"     /* LT_SHARED_GGML: lt_ggml_dl_scrub_env() */
-#if defined(_WIN32) && defined(LT_ENABLE_GPU)
-/* native-Windows GPU flavor: the CLIP shim lives in the engine DLL, which calls
-   back through hooks (cmake/windows/gpu-engine/lt_engine.h) */
-#include "lt_engine.h"
-
-/* ... and opens files with MSVC's C runtime, outside rampart's path handling
-   ("/tmp" is not mapped there).  Read the file here -- fopen is the compat
-   layer's -- and embed the bytes, keeping the shim's two failures apart:
-   "cannot open" for a file that cannot be read, its decode error otherwise. */
-static int clip_embed_path(clip_handle *h, const char *path, float *vec, int normalize,
-                           char *err, size_t errlen)
-{
-    FILE *f = fopen(path, "rb");
-    long len = -1;
-    unsigned char *buf = NULL;
-    int rc;
-
-    if (!f) {
-        snprintf(err, errlen, "cannot open image file '%s': %s", path, strerror(errno));
-        return -1;
-    }
-    if (fseek(f, 0, SEEK_END) != 0 || (len = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0 ||
-        !(buf = (unsigned char *) malloc(len ? (size_t) len : 1)) ||
-        fread(buf, 1, (size_t) len, f) != (size_t) len) {
-        snprintf(err, errlen, "cannot read image file '%s'", path);
-        fclose(f);
-        free(buf);
-        return -1;
-    }
-    fclose(f);
-    rc = clip_embed_image_mem(h, buf, (size_t) len, vec, normalize, err, errlen);
-    free(buf);
-    return rc;
-}
-#define clip_embed_image_file clip_embed_path
-#endif
 
 /* get_current_thread() is provided by the rampart binary; keep the reference WEAK
  * so a non-rampart host that dlopens this .so still links (there errMsg is a no-op). */
@@ -415,20 +379,14 @@ size_t rp_clip_embed_image_path(void *handle, const char *path, float **out_vec)
     return (size_t) dim;
 }
 
-#if defined(_WIN32) && defined(LT_ENABLE_GPU)
-static void clip_warn_str(const char *s) { clip_warn("%s", s); }
-#endif
-
 duk_ret_t duk_open_module(duk_context *ctx) {
     lt_ggml_dl_scrub_env();    /* LT_SHARED_GGML: ignore a foreign GGML_BACKEND_PATH */
-#if defined(_WIN32) && defined(LT_ENABLE_GPU)
-    {   /* the engine is delay-loaded: load it now, finding its CUDA runtime */
+#if defined(_WIN32) && defined(LT_GGML_DL)
+    {   /* the llama.cpp DLLs are delay-loaded: load them now, from modules/llamacpp */
         char eerr[512];
-        if (lt_engine_load(LT_ENGINE_DLL, LT_CUDA_MAJOR, eerr, sizeof eerr) != 0)
+        if (lt_ggml_dl_open(eerr, sizeof eerr) != 0)
             RP_THROW(ctx, "rampart-clip: %s", eerr);
     }
-    lt_engine_set_clip_warn(clip_warn_str);
-    lt_engine_set_thread_num(get_thread_num);
 #endif
     duk_push_object(ctx);
     /* initEmbed is the canonical name (langtools convention: initEmbed / initGen /

@@ -1,6 +1,6 @@
-/* lt_engine_load.c -- load a native-Windows GPU engine DLL, compiled into each
- * module that uses one (rampart-llamacpp_<flavor>.so, rampart-clip_<flavor>.so,
- * rampart-faiss_<flavor>.so).  The modules delay-load the engine, and call
+/* lt_engine_load.c -- load a native-Windows GPU engine DLL (the faiss engine,
+ * langtools-faiss-<flavor>.dll), compiled into the module that uses it
+ * (rampart-faiss_<flavor>.so).  The module delay-loads the engine, and calls
  * lt_engine_load() first thing in duk_open_module(): once the engine is loaded
  * by name, the delay-load binding finds it.
  *

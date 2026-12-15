@@ -172,14 +172,7 @@ static int g_gpu_kind = 0;
 #if ( defined(LT_ENABLE_GPU) && !defined(__APPLE__) )
     #define HAVE_CUDA 1
 
-    #ifdef _WIN32
-    /* native Windows: this file is built with llvm-mingw, CUDA's headers need
-       MSVC -- the engine DLL answers the guard's few runtime calls
-       (cmake/windows/gpu-engine/lt_cuda_win.h) */
-    #include "lt_cuda_win.h"
-    #else
     #include <cuda_runtime.h>
-    #endif
     #include "ggml-backend.h"
 
     /* sm numbers this build has NATIVE SASS for, baked from CMAKE_CUDA_ARCHITECTURES
@@ -5117,12 +5110,6 @@ static duk_ret_t llamacpp_embed_defaults(duk_context *ctx)
     return 1;
 }
 
-#if defined(_WIN32) && HAVE_CUDA
-/* the native-Windows GPU engine (a separately built DLL, lt_engine.h) calls
-   back through hooks instead of linking to lt_warn() and rampart */
-static void lt_warn_str(const char *s) { lt_warn("%s", s); }
-#endif
-
 #ifdef LANGTOOLS_MAIN_INCLUDE
 static duk_ret_t open_llama(duk_context *ctx)
 #else
@@ -5132,14 +5119,12 @@ duk_ret_t duk_open_module(duk_context *ctx)
     struct llog_cap *cap = NULL;
     static int isloaded = 0;
 
-#if defined(_WIN32) && HAVE_CUDA
-    {   /* the engine is delay-loaded: load it now, finding its CUDA runtime */
+#if defined(_WIN32) && defined(LT_GGML_DL)
+    {   /* the llama.cpp DLLs are delay-loaded: load them now, from modules/llamacpp */
         char eerr[512];
-        if (lt_engine_load(LT_ENGINE_DLL, LT_CUDA_MAJOR, eerr, sizeof eerr) != 0)
+        if (lt_ggml_dl_open(eerr, sizeof eerr) != 0)
             RP_THROW(ctx, "rampart-llamacpp: %s", eerr);
     }
-    lt_engine_set_lt_warn(lt_warn_str);
-    lt_engine_set_thread_num(get_thread_num);
 #endif
 
     /* the return object */
