@@ -36,8 +36,10 @@ endif()
 # statically linked llama-server and install it as modules/llamacpp/llama-server --
 # the same place the shared build puts its llama-server.  It carries its own copy of
 # ggml (~20 MB on macOS); there is no CUDA here, so nothing large is duplicated.
-# macOS and FreeBSD (whose x86 CPU tiers are wired into the server, CMakeLists.txt);
-# 32-bit ARM to follow.
+# macOS and FreeBSD (x86 CPU tiers, when built, are wired into the server too:
+# CMakeLists.txt).  Not on 32-bit ARM, by choice: 64-bit Pis get llama-server from the
+# aarch64 Linux build, and the 32-bit-only boards (Pi Zero/1/2) can't usefully run an
+# LLM; their gcc 8 is also untested with the server's C++17.
 if(NOT LT_SHARED_GGML AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD"))
   set(_lt_static_server_default ON)
 else()

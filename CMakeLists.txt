@@ -904,6 +904,13 @@ endif()
 # LT_STATIC_SERVER (extern.cmake): build the static llama-server along with the module
 if(LT_STATIC_SERVER)
     add_dependencies(rampart-llamacpp llama-server)
+    # -pthread explicitly: the faiss setup FORCEs CMAKE_THREAD_LIBS_INIT "" into the
+    # cache, so llama-server's Threads link is empty from the second configure on
+    # (FreeBSD: "undefined symbol: pthread_create"; macOS has threads in libSystem).
+    # Same fix as the shared build's linker flags in extern/extern.cmake.
+    if(NOT APPLE AND NOT WIN32)
+        target_link_options(llama-server PRIVATE -pthread)
+    endif()
     if(TARGET lt-ggml-cpu-tiers)
         # x86 (FreeBSD): give the server the same runtime-picked CPU tiers as the
         # modules.  Added as OBJECTS so they always link and the dispatcher wins over

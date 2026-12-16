@@ -60,9 +60,34 @@ var OUT = process.scriptPath + "/rampart-models-catalog.json";
 var CONFIG = {
     embedTop:  20,     /* how many models per category to keep, by downloads */
     rerankTop: 10,
-    genTop:    30,
+    genTop:    30,     /* gen models from the general (all-owner) sweeps */
+    unslothTop:   60,  /* gen models from unsloth's own gguf catalog */
+    bartowskiTop: 40,  /* ... and bartowski's (base models of known makers only) */
     scanLimit: 250     /* how many search results to consider per query */
 };
+
+/* GGUF SOURCE PRIORITY (Aaron, 2026-12-15): unsloth first, bartowski second --
+ * the most stable gguf producers -- then the model's own org, then the other
+ * converters.  Applies wherever a gguf repo is CHOSEN: discovery, and gen-model
+ * pins (a pin to another org is replaced when unsloth/bartowski carry a viable
+ * copy, unless the override says exact:true).  embed/rerank pins are always
+ * exact: they record verified-working conversions (see the e5 and
+ * qwen3-reranker notes in OVERRIDES).  rampart-models.js's live discovery uses
+ * the same order. */
+var PREFERRED_ORGS = [ "unsloth", "bartowski" ];
+
+/* bartowski names repos <maker-org>_<Model>-GGUF.  Only repos whose prefix is
+ * a real model maker are base models (the rest are community fine-tunes), and
+ * only those get the prefix stripped for the alias (Qwen_Qwen3-8B -> qwen3-8b). */
+var MAKER_ORGS = [
+    "qwen", "meta-llama", "google", "mistralai", "microsoft", "deepseek-ai",
+    "nvidia", "ibm-granite", "huggingfacetb", "liquidai", "openai", "allenai",
+    "zai-org", "thudm", "moonshotai", "baidu", "tencent", "kwaipilot",
+    "cohereforai", "coherelabs", "tiiuae", "internlm", "openbmb", "minimaxai",
+    "stepfun-ai", "xiaomimimo", "inclusionai", "ai21labs", "servicenow-ai",
+    "swiss-ai", "arcee-ai", "nousresearch", "prime-intellect", "upstage",
+    "lgai-exaone", "rednote-hilab", "bytedance-seed", "ornith-ai", "prism-ml"
+];
 
 /* Established orgs, in preference order, for ranking format-companion repos.
  * A repo whose owner matches the model's own family (qwen -> Qwen) always
@@ -369,6 +394,10 @@ var OVERRIDES = {
     },
     /* --- junk / non-text models the sweeps surface --- */
     "w2v-bert-2.0": "skip",                    /* speech embedder, not text */
+    "wavlm-large": "skip",                     /* speech model, not text */
+    "bge-small-en-v1.5-onnx-q": "skip",        /* a quantized-onnx mirror, not a model */
+    "dongfangshuo-qwen3.8-27b-nsfw-v4": "skip",
+    "deepseek-r1-gguf-ud": "skip",             /* pre-normName-fix alias of deepseek-r1 */
     "stories15m_moe": "skip",                  /* ggml-org test model */
     /* --- 2026-08 sweep guard: high-download entries that must NOT enter
      * the catalog.  Gguf only from unaffiliated mirrors (hy3,
@@ -394,6 +423,7 @@ var OVERRIDES = {
     /* discovery's alias for the SAME bartowski repo the kat-coder-v2.5
      * override pins -- skip the ugly duplicate */
     "kwaipilot_kat-coder-v2.5-dev": "skip",
+    "kat-coder-v2.5-dev": "skip",      /* same repo, now that the Maker_ prefix is stripped */
     /* bartowski org_Model naming produces a dup alias of qwen3-0.6b */
     "qwen_qwen3-0.6b": "skip",
     /* discovery alias for the SAME repo the deepseek-r1-qwen-7b classic pins */
@@ -434,13 +464,19 @@ var OVERRIDES = {
 
 /* =================================================================== */
 var failures = [], report = [];
+/* the previous catalog, read up front: discovery falls back to it when HF
+ * rate-limits a lookup, and models it no longer finds are carried forward */
+var PRIOR = null;
+try { PRIOR = JSON.parse(readFile(OUT, true)).catalog; } catch (e) {}
+/* repos whose lookups failed TRANSIENTLY (429/5xx/network after every retry) */
+var transient = {};
 
 function apiGet(path) {
     var opts = {};
     if (TOKEN) opts.headers = { "Authorization": "Bearer " + TOKEN };
-    var res, backoff = [2, 8, 20];
+    var res, backoff = [2, 8, 20, 60, 120];
     for (var attempt = 0; ; attempt++) {
-        sleep(0.15);                       /* stay well under HF's rate limits */
+        sleep(0.3);                        /* stay well under HF's rate limits */
         res = curl.fetch(HF + path, opts);
         if (res.status === 200) break;
         /* 429/5xx/network hiccup: back off and retry */
@@ -448,6 +484,10 @@ function apiGet(path) {
             fprintf(stderr, "  (HTTP %d on %s -- retrying in %ds)\n", res.status, path, backoff[attempt]);
             sleep(backoff[attempt]);
             continue;
+        }
+        if (res.status === 429 || res.status >= 500 || res.status <= 0) {
+            var m = /^\/api\/models\/([^?]+?)(\/tree\/.*)?(\?.*)?$/.exec(path);
+            if (m) transient[decodeURI(m[1])] = res.status;
         }
         return { _status: res.status };
     }
@@ -563,11 +603,14 @@ function attachPrompts(alias, entry) {
 /* strip org, -GGUF/-ONNX/quant suffixes; lowercase -> the catalog alias */
 function normName(repoId) {
     var b = repoId.split("/").pop();
+    var mk = bartowskiMaker(repoId);
+    if (mk) b = b.substring(mk.length + 1);      /* Qwen_Qwen3-8B -> Qwen3-8B */
     /* strip -GGUF/-ONNX/quant/"Embedding" suffixes in any order until stable
      * (handles names like foo-gguf-q8_0 and foo-Q4_K_M-GGUF alike) */
     for (;;) {
         var before = b;
         b = b.replace(/[-_.](gguf|onnx)$/i, "");
+        b = b.replace(/[-_.]gguf[-_.]ud$/i, "");      /* unsloth's Model-GGUF-UD repos */
         b = b.replace(/[-_.]?(embedding|text-embedding)$/i, "");
         b = b.replace(/[-_.](i?q[0-9][a-z0-9_]*|f16|f32|bf16|fp16)$/i, "");
         if (b === before) break;
@@ -576,21 +619,37 @@ function normName(repoId) {
     return b.toLowerCase();
 }
 
+/* bartowski/<Maker>_<Model>-GGUF -> "<Maker>" when Maker is a known model maker,
+ * else null (unprefixed, or a community fine-tune) */
+function bartowskiMaker(repoId) {
+    var parts = repoId.split("/");
+    if (parts.length < 2 || parts[0].toLowerCase() !== "bartowski") return null;
+    var u = parts[1].indexOf("_");
+    if (u <= 0) return null;
+    var mk = parts[1].substring(0, u);
+    return MAKER_ORGS.indexOf(mk.toLowerCase()) !== -1 ? mk : null;
+}
+
 /* the model "family" word, for owner-match ranking (qwen3-4b -> qwen) */
 function famWord(alias) { return (alias.match(/^[a-z]+/) || [alias])[0]; }
 
 function compact(s) { return s.replace(/[-_.]/g, ""); }
 
-/* rank candidate repos for a given alias: family-owner first, then converter
- * orgs by list order, then anything, downloads desc within a tier */
+/* source priority of a repo for a given alias (lower wins): PREFERRED_ORGS in
+ * order, then the model's own family org, then the other converter orgs in list
+ * order, then anyone */
+function ownerTier(alias, id) {
+    var owner = id.split("/")[0].toLowerCase();
+    var pi = PREFERRED_ORGS.indexOf(owner);
+    if (pi !== -1) return pi;
+    if (owner.indexOf(famWord(alias)) !== -1) return PREFERRED_ORGS.length;
+    var ci = CONVERTER_ORGS.map(function (o) { return o.toLowerCase(); }).indexOf(owner);
+    return ci >= 0 ? PREFERRED_ORGS.length + 1 + ci : 1000;
+}
+
+/* rank candidate repos for a given alias: ownerTier, downloads desc within a tier */
 function rankCandidates(alias, cands) {
-    var fam = famWord(alias);
-    function tier(id) {
-        var owner = id.split("/")[0].toLowerCase();
-        if (owner.indexOf(fam) !== -1) return 0;
-        var ci = CONVERTER_ORGS.map(function (o) { return o.toLowerCase(); }).indexOf(owner);
-        return ci >= 0 ? 1 + ci : 1000;
-    }
+    function tier(id) { return ownerTier(alias, id); }
     return cands.slice().sort(function (a, b) {
         var ta = tier(a.id), tb = tier(b.id);
         if (ta !== tb) return ta - tb;
@@ -686,45 +745,65 @@ function resolveOnnx(alias, origRepo, origTree) {
 }
 
 /* build the gguf side: original repo if it ships gguf, else ranked search */
-function resolveGguf(alias, origRepo, origTree, wantReport) {
-    var cands = [];
-    if (origTree && ggufQuants(origTree))
-        cands.push({ id: origRepo, downloads: 1e12 });   /* first-party wins */
-    else {
-        var j = apiGet("/api/models?search=" + encodeURIComponent(alias) +
+/* exact-name gguf repos for alias: a general search plus one per PREFERRED_ORGS
+ * owner (a popular base name's general results are crowded with fine-tunes, so
+ * unsloth's or bartowski's copy can miss the top 10).  Candidate must actually
+ * be this model, not a lookalike: exact match ignoring punctuation (L-6 == l6),
+ * so v1 never grabs a v1.5 repo. */
+function searchGgufCands(alias) {
+    var out = [], seen = {};
+    var qs = [ "" ].concat(PREFERRED_ORGS.map(function (o) { return "&author=" + o; }));
+    for (var q = 0; q < qs.length; q++) {
+        var j = apiGet("/api/models?search=" + encodeURIComponent(alias) + qs[q] +
                        "&filter=gguf&sort=downloads&direction=-1&limit=10");
-        if (Array.isArray(j))
-            for (var i = 0; i < j.length; i++) {
-                /* candidate must actually be this model, not a lookalike:
-                 * exact match ignoring punctuation (L-6 == l6), so v1 never
-                 * grabs a v1.5 repo */
-                if (compact(normName(j[i].id)) === compact(alias))
-                    cands.push(j[i]);
+        if (!Array.isArray(j)) continue;
+        for (var i = 0; i < j.length; i++)
+            if (!seen[j[i].id] && compact(normName(j[i].id)) === compact(alias)) {
+                seen[j[i].id] = 1; out.push(j[i]);
             }
     }
+    return out;
+}
+
+/* choose the gguf repo for alias.  mode:
+ *   "exact"    -- origRepo is a pin to keep as is (embed/rerank pins, exact:true)
+ *   "pin"      -- origRepo is a gen pin: it competes with unsloth/bartowski copies
+ *   undefined  -- discovery: origRepo is the model's original repo (used only if
+ *                 it ships gguf files), competing with everything search finds */
+function resolveGguf(alias, origRepo, origTree, wantReport, mode) {
+    var cands = [];
+    if (origTree && ggufQuants(origTree))
+        cands.push({ id: origRepo, downloads: 1e12 });
+    if (mode !== "exact") {
+        var found = searchGgufCands(alias);
+        for (var i = 0; i < found.length; i++)
+            if (found[i].id !== origRepo) cands.push(found[i]);
+    }
     if (!cands.length) return null;
-    var best = pickBestGguf(alias, rankCandidates(alias, cands), origRepo, origTree, wantReport);
-    return best;
+    return pickBestGguf(alias, rankCandidates(alias, cands), origRepo, origTree, wantReport);
+}
+
+/* the resolve mode for an override's gguf pin (see resolveGguf) */
+function pinMode(category, ov) {
+    return (ov.exact || category !== "gen") ? "exact" : "pin";
 }
 
 /* Inspect up to the first 5 viable ranked candidates and pick by
  * (rank tier, quant coverage desc, downloads desc) -- so an official
  * single-quant repo doesn't beat a converter repo carrying every quant. */
 function pickBestGguf(alias, ranked, origRepo, origTree, wantReport) {
-    var fam = famWord(alias);
-    function tierOf(id) {
-        var owner = id.split("/")[0].toLowerCase();
-        if (owner.indexOf(fam) !== -1) return 0;
-        var ci = CONVERTER_ORGS.map(function (o) { return o.toLowerCase(); }).indexOf(owner);
-        return ci >= 0 ? 1 + ci : 1000;
-    }
-    var viable = [];
+    function tierOf(id) { return ownerTier(alias, id); }
+    var viable = [], unreadable = [];
     for (var i = 0; i < ranked.length && viable.length < 5; i++) {
         var tree = (ranked[i].id === origRepo) ? origTree : repoTree(ranked[i].id);
+        if (!tree && transient[ranked[i].id])
+            unreadable.push({ id: ranked[i].id, tier: tierOf(ranked[i].id) });
         if (!tree) continue;
         var quants = ggufQuants(tree);
         if (!quants) continue;
         var meta = repoMeta(ranked[i].id);
+        if (!meta && transient[ranked[i].id])
+            unreadable.push({ id: ranked[i].id, tier: tierOf(ranked[i].id) });
         if (!meta) continue;
         viable.push({ id: ranked[i].id, tier: tierOf(ranked[i].id),
                       nq: Object.keys(quants).length, quants: quants, meta: meta });
@@ -742,6 +821,15 @@ function pickBestGguf(alias, ranked, origRepo, origTree, wantReport) {
         return (b.meta.downloads || 0) - (a.meta.downloads || 0);
     });
     var w = viable[0];
+    /* a better-ranked candidate we could not READ (rate limit, outage) must not
+     * lose to a lower one by default: keep the previous choice, and say so */
+    for (var ui = 0; ui < unreadable.length; ui++)
+        if (unreadable[ui].tier < w.tier) {
+            failures.push(alias + ": " + unreadable[ui].id + " unreadable (HTTP " +
+                          transient[unreadable[ui].id] + ") -- kept the previous gguf choice");
+            if (PRIOR && PRIOR[alias] && PRIOR[alias].gguf) return PRIOR[alias].gguf;
+            break;
+        }
     var out = { repo: w.id, revision: w.meta.sha, quants: w.quants,
                 license: w.meta.license, downloads: w.meta.downloads };
     if (w.meta.gated) out.gated = true;
@@ -788,7 +876,7 @@ function discoverEmbedRerank(category, queries, topN, catalog) {
               : ov.onnx ? resolveOnnx(alias, ov.onnx, null)
               : resolveOnnx(alias, repo, tree);
         var g = (ov.gguf === null) ? null
-              : ov.gguf ? resolveGguf(alias, ov.gguf, repoTree(ov.gguf), false)
+              : ov.gguf ? resolveGguf(alias, ov.gguf, repoTree(ov.gguf), false, "exact")
               : resolveGguf(alias, repo, tree, true);
         if (o) entry.onnx = o;
         if (g) entry.gguf = g;
@@ -812,43 +900,85 @@ function discoverEmbedRerank(category, queries, topN, catalog) {
     }
 }
 
-function discoverGen(topN, catalog) {
-    var list = sweep("/api/models?pipeline_tag=text-generation&filter=gguf" +
-                     "&sort=downloads&direction=-1&limit=" + CONFIG.scanLimit);
-    /* group by normalized base name, rank within each group.  Only accept
-     * repos owned by the model's own family org or an established converter
-     * org -- downloads-sorted gen results are polluted with fine-tune slop
-     * from unknown owners. */
-    var convLower = CONVERTER_ORGS.map(function (o) { return o.toLowerCase(); });
-    var groups = {};
-    for (var i = 0; i < list.length; i++) {
-        var alias = normName(list[i].id);
-        if (OVERRIDES[alias] === "skip") continue;
-        var owner = list[i].id.split("/")[0].toLowerCase();
-        if (owner.indexOf(famWord(alias)) === -1 && convLower.indexOf(owner) === -1)
-            continue;
-        (groups[alias] = groups[alias] || []).push(list[i]);
-    }
-    /* order groups by their best downloads */
-    var names = Object.keys(groups).sort(function (a, b) {
-        function best(g) { var m = 0; for (var i = 0; i < g.length; i++) m = Math.max(m, g[i].downloads || 0); return m; }
-        return best(groups[b]) - best(groups[a]);
-    });
+/* pipeline tags that mean "an LLM llama.cpp can generate with".  Multimodal
+ * LLMs (Qwen3.5+, Gemma 3+/4 ...) are tagged image-text-to-text, not
+ * text-generation, so a text-generation-only sweep never sees them. */
+var GEN_TAGS = { "text-generation": 1, "text2text-generation": 1,
+                 "image-text-to-text": 1, "audio-text-to-text": 1, "any-to-any": 1 };
 
-    var kept = 0;
-    for (var n = 0; n < names.length && kept < topN; n++) {
-        var alias = names[n];
-        if (catalog[alias]) continue;
+function discoverGen(topN, catalog) {
+    var convLower = CONVERTER_ORGS.map(function (o) { return o.toLowerCase(); });
+    var groups = {}, best = {}, quota = {};      /* alias -> repos; best dl; sweep */
+    var seenId = {};
+    function add(item, src) {
+        var alias = normName(item.id);
+        if (OVERRIDES[alias] === "skip" || seenId[item.id]) return;
+        /* safety-stripped / uncensored derivatives are never catalogued */
+        if (/abliterat|uncensor|heretic|jailbr|nsfw/i.test(alias)) return;
+        seenId[item.id] = 1;
+        (groups[alias] = groups[alias] || []).push(item);
+        best[alias] = Math.max(best[alias] || 0, item.downloads || 0);
+        /* the first sweep to supply an alias owns it (preferred sweeps run first) */
+        if (!quota[alias]) quota[alias] = src;
+    }
+    /* 1. the preferred producers' own catalogs.  bartowski: base models of
+     *    known makers only (his Maker_ prefix); unsloth: everything it ships */
+    var srcs = [ { org: "unsloth", top: CONFIG.unslothTop },
+                 { org: "bartowski", top: CONFIG.bartowskiTop } ];
+    for (var si = 0; si < srcs.length; si++) {
+        var l = sweep("/api/models?author=" + srcs[si].org + "&filter=gguf" +
+                      "&sort=downloads&direction=-1&limit=" + CONFIG.scanLimit);
+        for (var i = 0; i < l.length; i++) {
+            if (!GEN_TAGS[l[i].pipeline_tag]) continue;
+            if (srcs[si].org === "bartowski" && !bartowskiMaker(l[i].id)) continue;
+            add(l[i], srcs[si].org);
+        }
+    }
+    /* 2. the general sweeps -- every owner, text-generation AND multimodal.
+     *    Only the model's own family org or an established converter org:
+     *    downloads-sorted gen results are polluted with fine-tune slop. */
+    var gen = sweep("/api/models?pipeline_tag=text-generation&filter=gguf" +
+                    "&sort=downloads&direction=-1&limit=" + CONFIG.scanLimit)
+        .concat(sweep("/api/models?pipeline_tag=image-text-to-text&filter=gguf" +
+                      "&sort=downloads&direction=-1&limit=" + CONFIG.scanLimit));
+    for (i = 0; i < gen.length; i++) {
+        var a = normName(gen[i].id);
+        var owner = gen[i].id.split("/")[0].toLowerCase();
+        if (owner.indexOf(famWord(a)) === -1 && convLower.indexOf(owner) === -1)
+            continue;
+        if (owner === "bartowski" && gen[i].id.indexOf("_") !== -1 && !bartowskiMaker(gen[i].id))
+            continue;                               /* a bartowski fine-tune */
+        add(gen[i], "general");
+    }
+    /* order by best downloads; each sweep keeps its own top N */
+    var names = Object.keys(groups).sort(function (x, y) { return best[y] - best[x]; });
+    var limit = { unsloth: CONFIG.unslothTop, bartowski: CONFIG.bartowskiTop, general: topN };
+    var kept = { unsloth: 0, bartowski: 0, general: 0 };
+
+    for (var n = 0; n < names.length; n++) {
+        var alias = names[n], src = quota[alias];
+        if (catalog[alias] || kept[src] >= limit[src]) continue;
         printf("%-34s ", alias); fflush(stdout);
         var ov = OVERRIDES[alias] || {};
         var g = null;
-        if (ov.gguf) g = resolveGguf(alias, ov.gguf, repoTree(ov.gguf), false);
-        else g = pickBestGguf(alias, rankCandidates(alias, groups[alias]), null, null, true);
+        if (ov.gguf) g = resolveGguf(alias, ov.gguf, repoTree(ov.gguf), true, pinMode("gen", ov));
+        else {
+            /* the swept repos plus a search, so the unsloth/bartowski copy of a
+             * model found through another owner still gets its priority */
+            var cands = groups[alias].slice(), have = {};
+            for (i = 0; i < cands.length; i++) have[cands[i].id] = 1;
+            var more = searchGgufCands(alias);
+            for (i = 0; i < more.length; i++)
+                if (!have[more[i].id]) { have[more[i].id] = 1; cands.push(more[i]); }
+            g = pickBestGguf(alias, rankCandidates(alias, cands), null, null, true);
+        }
         if (!g) { printf("(no usable gguf -- skipped)\n"); continue; }
         catalog[alias] = { category: "gen", gguf: g };
-        printf("gguf:%dq (%s)\n", Object.keys(g.quants).length, g.repo);
-        kept++;
+        printf("gguf:%dq (%s) [%s]\n", Object.keys(g.quants).length, g.repo, src);
+        kept[src]++;
     }
+    printf("  gen kept: unsloth %d, bartowski %d, general %d\n",
+           kept.unsloth, kept.bartowski, kept.general);
 }
 
 /* ------------------------------ run ------------------------------ */
@@ -894,7 +1024,8 @@ if (PIN_IX !== -1) {
         if (pov.ocr) pentry.ocr = pov.ocr;             /* whole OCR map, verbatim */
         if (pov.gguf === null) delete pentry.gguf;      /* format dropped */
         else if (pov.gguf) {
-            var pg = resolveGguf(pname, pov.gguf, repoTree(pov.gguf), false);
+            var pg = resolveGguf(pname, pov.gguf, repoTree(pov.gguf), true,
+                                 pinMode(pentry.category, pov));
             if (pg) pentry.gguf = pg;
             else failures.push(pname + ": pinned gguf repo unusable: " + pov.gguf);
         }
@@ -939,7 +1070,7 @@ discoverEmbedRerank("rerank", [
     "/api/models?pipeline_tag=text-ranking&sort=downloads&direction=-1&limit=" + CONFIG.scanLimit
 ], CONFIG.rerankTop, catalog);
 
-printf("\n== gen (text-generation + gguf) ==\n");
+printf("\n== gen (unsloth + bartowski catalogs, text-generation + image-text-to-text gguf) ==\n");
 discoverGen(CONFIG.genTop, catalog);
 
 /* overrides that ADD models discovery didn't surface */
@@ -949,7 +1080,7 @@ for (var name in OVERRIDES) {
     printf("%-34s (override) ", name); fflush(stdout);
     var entry = { category: ov.category };
     if (ov.onnx) { var o = resolveOnnx(name, ov.onnx, null); if (o) entry.onnx = o; }
-    if (ov.gguf) { var g = resolveGguf(name, ov.gguf, repoTree(ov.gguf), false); if (g) entry.gguf = g; }
+    if (ov.gguf) { var g = resolveGguf(name, ov.gguf, repoTree(ov.gguf), true, pinMode(ov.category, ov)); if (g) entry.gguf = g; }
     if (ov.dim) entry.dim = ov.dim;    /* static dim for a gguf-only model (e.g. CLIP) */
     if (ov.license) entry.license = ov.license;  /* model license when the conversion
                                                     repo is untagged */
@@ -957,6 +1088,28 @@ for (var name in OVERRIDES) {
     if (entry.onnx || entry.gguf || entry.ocr) { attachPrompts(name, entry); catalog[name] = entry; printf("ok\n"); }
     else { printf("FAILED\n"); failures.push(name + ": override repos unusable"); }
 }
+
+/* Carry forward every previous model this sweep did not find again.  Discovery
+ * ranks by downloads, so a model slipping below a cutoff would otherwise vanish
+ * from every install the moment the catalog is pushed (it happened: qwen3-30b-a3b,
+ * qwen2.5-14b/32b/72b, then seven built-ins in one sweep).  A model now leaves
+ * the catalog only by an explicit "skip" in OVERRIDES.  gen entries are
+ * re-resolved -- so they still move to an unsloth/bartowski copy -- the rest
+ * are kept exactly as they were (verified conversions). */
+var carried = [];
+if (PRIOR) for (var pn in PRIOR) {
+    if (catalog[pn] || OVERRIDES[pn] === "skip") continue;
+    var pe = JSON.parse(JSON.stringify(PRIOR[pn]));
+    if (pe.category === "gen" && pe.gguf && pe.gguf.repo && !(OVERRIDES[pn] || {}).exact) {
+        var cg = resolveGguf(pn, pe.gguf.repo, repoTree(pe.gguf.repo), true, "pin");
+        if (cg) pe.gguf = cg;
+    }
+    catalog[pn] = pe;
+    carried.push(pn);
+}
+if (carried.length)
+    printf("\n-- carried forward (no longer in a top-N sweep; drop with \"skip\") --\n  %s\n",
+           carried.join(", "));
 
 }   /* !PROMPTS_ONLY */
 
