@@ -579,13 +579,20 @@ function mmprojQuants(tree) {
     return Object.keys(q).length ? q : null;
 }
 
+/* side files: projectors opt-in per override ({mmproj: true}) as before, and for
+ * every gen model (a vision LLM needs its projector to see); speculative-decoding
+ * drafts for every gen model (gguf.draft = {kind: {QUANT: {file, size}}}) */
 function attachMmproj(alias, entry) {
     var ov = OVERRIDES[alias];
-    if (!ov || ov === "skip" || !ov.mmproj || !entry.gguf) return;
+    if (ov === "skip" || !entry.gguf) return;
+    var want = !!(ov && ov.mmproj), gen = entry.category === "gen";
+    if (!want && !gen) return;
     var tree = repoTree(entry.gguf.repo);
     var q = tree && mmprojQuants(tree);
     if (q) entry.gguf.mmproj = q;
-    else failures.push(alias + ": override asks for mmproj but " + entry.gguf.repo + " has none");
+    else if (want) failures.push(alias + ": override asks for mmproj but " + entry.gguf.repo + " has none");
+    var d = gen && tree && draftQuants(tree);
+    if (d) entry.gguf.draft = d; else delete entry.gguf.draft;
 }
 
 function attachPrompts(alias, entry) {
@@ -664,14 +671,41 @@ var QUANT_RE = /(?:^|[-_.])((?:ud-)?(?:i?q[0-9][a-z0-9_]*|mxfp[0-9][a-z0-9_]*|f1
 
 var SPLIT_RE = /-(\d{5})-of-(\d{5})\.gguf$/i;
 
+/* a speculative-decoding draft shipped beside a model (kind = llama-server's
+ * --spec-type draft-<kind>), or null: mtp-*, dflash(2)-*, dspark-*, eagle*-*,
+ * lilicorr-*, or anything in a folder of one of those names.  Never a quant of the model: before this, unsloth's
+ * MTP/dflash-*-Q8_0.gguf (0.4 GB) won qwen4-35b-a3b's Q8_0 slot by the
+ * smaller-file rule below.  Same rule in rampart-models.js (draftKind). */
+function draftKind(p) {
+    var b = p.split("/").pop(), m = /^(mtp|dflash2?|dspark|eagle\d*|lilicorr)[-_]/i.exec(b);
+    if (m) return m[1].toLowerCase();
+    m = /(?:^|\/)(mtp|dflash2?|dspark|eagle\d*|lilicorr)\//i.exec(p);
+    return m ? m[1].toLowerCase() : null;
+}
+
+/* the drafts in a repo: {kind: {QUANT: {file, size}}} or null */
+function draftQuants(tree) {
+    var d = {}, n = 0;
+    for (var i = 0; i < tree.length; i++) {
+        var p = tree[i].path, k;
+        if (!/\.gguf$/i.test(p) || /mmproj/i.test(p) || !(k = draftKind(p))) continue;
+        var m = QUANT_RE.exec(p), q = m ? m[1].toUpperCase() : "DEFAULT";
+        d[k] = d[k] || {};
+        if (!d[k][q] || tree[i].size < d[k][q].size) { d[k][q] = { file: p, size: tree[i].size }; n++; }
+    }
+    return n ? d : null;
+}
+
 function ggufQuants(tree) {
     var quants = {}, groups = {};
     for (var i = 0; i < tree.length; i++) {
         var p = tree[i].path;
         if (!/\.gguf$/i.test(p)) continue;
         if (/mmproj/i.test(p)) continue;                    /* vision projectors */
-        if (/(^|\/)eagle\d*-/i.test(p)) continue;           /* EAGLE draft heads (a
-             draft's Q8_0 would win the default-quant pick over e.g. MXFP4) */
+        if (draftKind(p)) continue;                         /* MTP / DFlash / EAGLE drafts
+             (a draft's Q8_0 would win the default-quant pick over e.g. MXFP4, and
+             the smaller-file rule below would let it take the model's Q8_0 slot);
+             recorded as gguf.draft by attachMmproj() */
         if (/imatrix/i.test(p) &&
             !/[-_.](i?q[0-9]|f16|f32|bf16|fp16|fp32|mxfp[0-9])/i.test(p)) continue;
              /* bare importance-matrix data (imatrix_unsloth.gguf, *-imatrix.gguf
@@ -974,7 +1008,9 @@ function discoverGen(topN, catalog) {
         }
         if (!g) { printf("(no usable gguf -- skipped)\n"); continue; }
         catalog[alias] = { category: "gen", gguf: g };
-        printf("gguf:%dq (%s) [%s]\n", Object.keys(g.quants).length, g.repo, src);
+        attachMmproj(alias, catalog[alias]);        /* its projectors and drafts */
+        printf("gguf:%dq (%s) [%s]%s%s\n", Object.keys(g.quants).length, g.repo, src,
+               g.mmproj ? " mmproj" : "", g.draft ? " draft:" + Object.keys(g.draft).join("+") : "");
         kept[src]++;
     }
     printf("  gen kept: unsloth %d, bartowski %d, general %d\n",
@@ -1103,6 +1139,7 @@ if (PRIOR) for (var pn in PRIOR) {
     if (pe.category === "gen" && pe.gguf && pe.gguf.repo && !(OVERRIDES[pn] || {}).exact) {
         var cg = resolveGguf(pn, pe.gguf.repo, repoTree(pe.gguf.repo), true, "pin");
         if (cg) pe.gguf = cg;
+        attachMmproj(pn, pe);                       /* its projectors and drafts */
     }
     catalog[pn] = pe;
     carried.push(pn);
