@@ -29,6 +29,9 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include "rampart.h"
+
+/* this module's version; bump it when the module changes (see rampart.h) */
+RP_MODULE_VERSION("0.8.0");
 #include "rp-utf8.h"       /* lt_utf8: CESU-8 from JS strings -> UTF-8 */
 #include "clip_shim.h"
 #include "lt_ggml_dl.h"     /* LT_SHARED_GGML: lt_ggml_dl_scrub_env() */

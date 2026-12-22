@@ -31,6 +31,9 @@
 #include <stdint.h>
 
 #include "rampart.h"
+
+/* this module's version; bump it when the module changes (see rampart.h) */
+RP_MODULE_VERSION("0.8.0");
 #include "rp-onnx-session.h"
 #include "ocr-image.h"
 #include "ocr-det.h"

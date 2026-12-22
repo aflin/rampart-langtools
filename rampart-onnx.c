@@ -30,6 +30,9 @@
 #include <sys/stat.h>   /* stat: directory self-config for rp_onnx_embed_* */
 #include <dirent.h>     /* opendir/readdir: find vocab.txt / *.onnx in a model dir */
 #include "rampart.h"
+
+/* this module's version; bump it when the module changes (see rampart.h) */
+RP_MODULE_VERSION("0.8.0");
 #include "rp-utf8.h"       /* lt_utf8: CESU-8 from JS strings -> UTF-8 */
 #include "onnx_shim.h"     /* native tokenizers (onnx_wp / onnx_sp) + session API */
 #include "rp-chunker.h"    /* structure-aware text chunking (shared source) */

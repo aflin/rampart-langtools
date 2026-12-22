@@ -29,6 +29,9 @@
 #include "rp-embed-cache.h"    /* content-keyed doc-result LRU (shared with rampart-onnx) */
 #include "rampart.h"
 
+/* this module's version; bump it when the module changes (see rampart.h) */
+RP_MODULE_VERSION("0.8.0");
+
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #include <sys/types.h>

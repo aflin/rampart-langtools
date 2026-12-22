@@ -20,6 +20,9 @@
 #include "llama_gen_shim.h"
 #include "rampart-langtools.h"
 #include "rampart.h"
+
+/* this module's version; bump it when the module changes (see rampart.h) */
+RP_MODULE_VERSION("0.8.0");
 #include "spm_c_wrapper.h"
 #include <c_api/AutoTune_c.h>
 #include <c_api/Clustering_c.h>
