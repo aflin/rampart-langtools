@@ -13,6 +13,7 @@
 {
   global:
     duk_open_module;
+    rp_module_version;   /* RP_MODULE_VERSION, read by rampart's loader */
     /* C-callable embed API for rampart-sql's `sql.set({onnxEmbed:...})`.
      * Adding just these five keeps the ORT/protobuf collision-avoidance
      * intact (everything else in the .so remains localized). */

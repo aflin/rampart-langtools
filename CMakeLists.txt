@@ -588,8 +588,11 @@ else()
     )
   endif()
 
+  # -lpthread again AFTER the static OpenBLAS: it calls pthread_atfork, which
+  # glibc < 2.34 provides only in libpthread_nonshared.a (unresolved -> fatal on arm64)
   list(APPEND FAISS_LIBS
     ${FOUND_LIBS}
+    -lpthread
   )
 
   # -Bsymbolic-functions: bind each module's *own* function references to its
@@ -1119,6 +1122,7 @@ if(ONNX_LIBS)
       "-Wl,-undefined,dynamic_lookup"
       "-Wl,-install_name,@rpath/rampart-onnx.so"
       "-Wl,-exported_symbol,_duk_open_module"
+      "-Wl,-exported_symbol,_rp_module_version"
       # the C embed API (dlsym'd by rampart-sql) -- mirrors rampart-onnx.map
       "-Wl,-exported_symbol,_rp_onnx_embed_*"
       # the session C ABI (dlsym'd by rampart-ocr) -- mirrors rampart-onnx.map
@@ -1148,6 +1152,9 @@ if(ONNX_LIBS)
       # jumps into freed text and segfaults (manifested on the glibc-2.17 runtime).
       "-Wl,-z,nodelete"
     )
+    # relink when the export list changes
+    set_property(TARGET rampart-onnx APPEND PROPERTY
+      LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rampart-onnx.map")
   endif()
   target_link_libraries(rampart-onnx PRIVATE
     ${ONNX_LIBS}
@@ -1201,6 +1208,7 @@ if(ONNX_LIBS)
       "-Wl,-undefined,dynamic_lookup"
       "-Wl,-install_name,@rpath/rampart-ocr.so"
       "-Wl,-exported_symbol,_duk_open_module"
+      "-Wl,-exported_symbol,_rp_module_version"
     )
   elseif(WIN32)
     # its own stb_image stays its own: a DLL resolves its references itself
@@ -1213,6 +1221,9 @@ if(ONNX_LIBS)
       # the global namespace, where rampart-clip already publishes its own copy.
       "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/rampart-ocr.map"
     )
+    # relink when the export list changes
+    set_property(TARGET rampart-ocr APPEND PROPERTY
+      LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rampart-ocr.map")
     target_link_libraries(rampart-ocr PRIVATE dl m)
   endif()
   install(TARGETS rampart-ocr ${LT_MODULE_INSTALL})

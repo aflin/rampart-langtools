@@ -9,7 +9,8 @@
 # precisely why it would be an unpleasant bug to acquire later, when one side
 # updates stb and the other does not.
 #
-# Export ONLY the module entry point. Internal cross-TU symbols (ocr_warn, the
+# Export ONLY what rampart looks up when it loads the module: the entry point
+# and the RP_MODULE_VERSION string. Internal cross-TU symbols (ocr_warn, the
 # det/rec/cls helpers) stay local: they are called within this .so, which
 # -Bsymbolic-functions already binds locally.
 #
@@ -19,6 +20,7 @@
 {
   global:
     duk_open_module;
+    rp_module_version;
   local:
     *;
 };
