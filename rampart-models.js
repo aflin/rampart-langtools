@@ -712,12 +712,14 @@ function fetchFile(url, dest, o) {
     var part = dest + ".part";
     var label = o.label || dest.split("/").pop();
     var want = wantSha(o);
+    /* the part may not exist: it is only created by an accepted response */
+    function rmPart() { if (isFile(part)) u.rmFile(part); }
 
     /* a previous run may have fully downloaded the payload and died before
      * the rename (or between): finalize it instead of re-downloading */
     if (!o.force && o.size > 0 && isFile(part) && fsize(part) === o.size) {
         if (want && sha256File(part) !== want)
-            u.rmFile(part);                            /* corrupt: re-download */
+            rmPart();                            /* corrupt: re-download */
         else {
             u.rename(part, dest);
             return dest;
@@ -734,6 +736,10 @@ function fetchFile(url, dest, o) {
         var mode = "w";
         if (isFile(part) && attempt < 3) {             /* final attempt: start clean */
             base = fsize(part);
+            /* a tiny part is not worth resuming, and it is what a server ERROR
+             * BODY looks like: versions before 2026-12-29 wrote those into the
+             * part file (see chunkCallback) */
+            if (base > 0 && base < 4096) { rmPart(); base = 0; }
             if (base > 0) { headers["Range"] = "bytes=" + base + "-"; mode = "a"; }
         }
         /* hash incrementally as chunks arrive; on a resume, feed the bytes
@@ -741,9 +747,36 @@ function fetchFile(url, dest, o) {
         var hash = want ? new crypto.HashStream("sha256") : null;
         if (hash && base > 0)
             hashFeedFile(hash, part, base);
-        var f = u.fopen(part, mode);
+        /* The part file is opened by the first chunk we ACCEPT, never before:
+         * an error response must leave an existing partial download exactly as
+         * it was (including on the start-clean attempt, whose "w" would
+         * otherwise truncate it for a server that then answers 503). */
+        var f = null, verdict = null;                  /* "ok" | "reject" */
         var got = base, lastDraw = 0;
         var res = { status: 0 };
+        /* Is this the body we asked for?  Decided once, on the first chunk.
+         * chunkCallback gets EVERY response body, error pages included: writing
+         * a 429/503 body into the part made the next attempt resume from the
+         * end of the error text -- a right-sized file with the error in it. */
+        function judge(r) {
+            /* a redirect hop's body (HF answers 302 -> CDN): not the answer yet */
+            if (r.status >= 300 && r.status < 400) return null;
+            if (base === 0) return r.status === 200 ? "ok" : "reject";
+            if (r.status === 206) {
+                var cr = r.headers && (r.headers["Content-Range"] || r.headers["content-range"]);
+                var m = /bytes\s+(\d+)-/i.exec(cr || "");
+                /* the range must begin exactly where our part ends */
+                return (m && parseInt(m[1], 10) === base) ? "ok" : "reject";
+            }
+            if (r.status === 200) {
+                /* the server ignored Range and is sending the WHOLE file: take
+                 * it from the top rather than append it and throw it all away */
+                base = 0; got = 0; mode = "w";
+                if (want) hash = new crypto.HashStream("sha256");
+                return "ok";
+            }
+            return "reject";
+        }
         curl.fetch(url, {
             location: true,
             headers: headers,
@@ -752,6 +785,11 @@ function fetchFile(url, dest, o) {
              * and duktape buffers cap at ~2GiB (RangeError: buffer too long) */
             skipFinalRes: true,
             chunkCallback: function (r) {
+                if (!verdict) {
+                    verdict = judge(r);
+                    if (verdict === "ok") f = u.fopen(part, mode);
+                }
+                if (verdict !== "ok") return;          /* never store an error body */
                 f.fprintf("%s", r.body);
                 if (hash) hash.update(r.body);
                 /* count bytes ourselves: r.progress is 32-bit and wraps
@@ -771,14 +809,23 @@ function fetchFile(url, dest, o) {
              * object arrives via the callback rather than the return value */
             callback: function (r) { res = r; }
         });
-        f.fclose();
+        if (f) f.fclose();
+        else if (res.status === 200 && base === 0 && !verdict) {
+            /* a genuinely empty file: no chunk ever arrived */
+            u.fopen(part, "w").fclose();
+        }
+        if (verdict === "reject" && res.status === 206) {
+            /* a 206 for a range we did not ask for: the part is untouched */
+            if (attempt < 3) { u.sleep(1); continue; }
+            throwErr("%s: server answered a range request with the wrong range", url);
+        }
 
         /* We request identity encoding, but a non-compliant server could
          * still send compressed bytes -- and chunkCallback writes RAW wire
          * bytes, so that would silently store a .gz.  Fail loudly instead. */
         var enc = res.headers && (res.headers["Content-Encoding"] || res.headers["content-encoding"]);
         if (enc && !/^identity$/i.test(enc)) {
-            u.rmFile(part);
+            rmPart();
             throwErr("%s: server sent Content-Encoding '%s' despite identity request -- refusing to store compressed bytes", url, enc);
         }
         if (res.status === 416) {
@@ -790,15 +837,10 @@ function fetchFile(url, dest, o) {
                 progressEnd(o.progress, label, o.size);
                 return dest;
             }
-            u.rmFile(part);
+            rmPart();
             continue;
         }
-        if (base > 0 && res.status === 200) {
-            /* we sent a Range but the server sent the FULL body -- our append
-             * just corrupted the part.  Start clean. */
-            u.rmFile(part);
-            continue;
-        }
+        /* (a 200 answer to a Range request restarts the part in judge()) */
         if (res.status !== 200 && res.status !== 206) {
             if (res.status === 401 || res.status === 403)
                 throwErr("%s: HTTP %d -- gated/private? set HF_TOKEN or pass opts.token", url, res.status);
@@ -816,7 +858,7 @@ function fetchFile(url, dest, o) {
                 var magic = new Uint8Array(fh2.fread(2));
                 fh2.fclose();
                 if (magic.length === 2 && magic[0] === 0x1f && magic[1] === 0x8b) {
-                    u.rmFile(part);
+                    rmPart();
                     throwErr("%s: payload arrived gzip-compressed (server ignored Accept-Encoding: identity)", url);
                 }
             } catch (e) { if (/gzip-compressed/.test(e.message)) throw e; }
@@ -828,7 +870,7 @@ function fetchFile(url, dest, o) {
         if (hash) {
             var got256 = hash.final();
             if (got256 !== want) {
-                u.rmFile(part);                        /* never keep corrupt bytes */
+                rmPart();                        /* never keep corrupt bytes */
                 if (attempt < 3) continue;             /* clean re-download */
                 throwErr("%s: sha256 mismatch (%s != %s)", dest, got256, want);
             }

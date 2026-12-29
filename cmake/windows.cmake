@@ -2,11 +2,14 @@
 # clang with the UCRT; no MSYS2/Cygwin), matching rampart's own Windows build.
 #
 # Included by CMakeLists.txt before extern/extern.cmake.  From a shell with
-# llvm-mingw, CMake and Ninja on PATH, and a rampart built for Windows:
+# llvm-mingw, CMake and Ninja on PATH, and an installed rampart on PATH:
 #
-#   cmake -S . -B build-win -G Ninja -DRP_PATH=C:/src/rampart/build-win
+#   cmake -S . -B build-win -G Ninja
 #   cmake --build build-win
+#   cmake --install build-win        # into the installed rampart's modules
 #
+# As on Linux, macOS and FreeBSD, the modules build against and install into
+# the rampart found on PATH.
 # How a module meets rampart here, compared with Linux:
 #   * a DLL cannot leave rampart's API unresolved for the loader to find in
 #     the executable: it links rampart.exe's import library (librampart.dll.a);
@@ -17,9 +20,11 @@
 #     version scripts) have no PE equivalent and are not needed: a DLL binds
 #     its own references at link time, and other modules do not interpose.
 #
-# RP_PATH is rampart's process.installPath: an install prefix, or the
-# build-win directory of a rampart build tree (then the headers come from
-# its source tree, as rampart-cmodule.js finds them).
+# RP_PATH is rampart's process.installPath, and where `cmake --install` puts
+# the modules.  It defaults to the rampart on PATH; set it only to build for
+# another rampart: an install prefix, or the build-win directory of a rampart
+# build tree (then the headers come from its source tree, as
+# rampart-cmodule.js finds them, and the modules install into that tree).
 
 if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
   message(WARNING "rampart-langtools on Windows is built with llvm-mingw (clang); "

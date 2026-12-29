@@ -1,8 +1,10 @@
 # Native-Windows GPU flavors (cu12, cu13) -- included by CMakeLists.txt in
 # place of the rest of the build when LT_ENABLE_GPU is on under WIN32.
 #
-#   cmake -S . -B build-win-cu12 -G Ninja -DLT_ENABLE_GPU=1 -DSUFFIX=cu12 \
-#         -DRP_PATH=C:/src/rampart/build-win
+#   cmake -S . -B build-win-cu12 -G Ninja -DLT_ENABLE_GPU=1 -DSUFFIX=cu12
+#
+# (RP_PATH defaults to the rampart on PATH, as for the CPU flavor: see
+# cmake/windows.cmake.)
 #
 # Builds what a CUDA runtime adds to the CPU flavor (a separate build, which
 # provides the modules and modules/llamacpp/, the llama.cpp DLLs), as on Linux:
