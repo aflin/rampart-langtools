@@ -1028,7 +1028,7 @@ static void htp_kparams_solve_hvx_mm(
 
     if (is_tiled) {
         kparams->tile_size         = htp_tensor_get_tile_size(wtype);
-        kparams->aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+        kparams->aligned_tile_size = htp_mm_hvx_aligned_tile_size(wtype, (uint32_t) ne10);
 
         const bool k_align = (ne10 % htp_tensor_get_tile_k(wtype) == 0);
 
@@ -1527,7 +1527,7 @@ static bool htp_kparams_solve_mmnx(
         if (opt_mm_select >= 1 && L.total_bytes <= vtcm_budget) {
             kparams->kernel_type       = hvx_ktype;
             kparams->tile_size         = htp_tensor_get_tile_size(wtype);
-            kparams->aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+            kparams->aligned_tile_size = htp_mm_hvx_aligned_tile_size(wtype, (uint32_t) ne10);
             kparams->act_row_size      = act_row_size;
             kparams->vtcm_bias_size    = 0;
             kparams->vtcm_scale_size   = (uint32_t) L.scale_bytes;
@@ -1673,7 +1673,8 @@ static bool htp_kparams_solve_binary_impl(
             }
         }
     } else {
-        if (ggml_is_permuted(src0) || ggml_is_permuted(dst) || !ggml_can_repeat(src1, src0)) {
+        // permuted src0/dst are fine as long as the rows are contiguous (checked in htp_binary_strides_safe), the kernels address rows through nb[1..3]
+        if (!ggml_can_repeat(src1, src0)) {
             return false;
         }
         if (!ggml_is_contiguous_rows(src1) && !ggml_is_permuted(src1)) {
@@ -1800,11 +1801,11 @@ static bool htp_kparams_solve_binary_impl(
 
     const bool src0_contig_dim1 = (src0->nb[2] == src0->ne[1] * src0->nb[1]);
     const bool src1_contig_dim1 = (src1->nb[2] == src1->ne[1] * src1->nb[1]);
-    const bool dst_contig_dim1  = (dst->nb[2]  == src0->ne[1] * dst->nb[1]);
+    const bool dst_contig_dim1  = (dst->nb[2]  == dst->ne[1]  * dst->nb[1]);
 
-    const bool src0_contig_dim2 = (src0->nb[3] == src0->ne[2] * src0->nb[2]);
-    const bool src1_contig_dim2 = (src1->nb[3] == src1->ne[2] * src1->nb[2]);
-    const bool dst_contig_dim2  = (dst->nb[3]  == src0->ne[2] * dst->nb[2]);
+    const bool src0_contig_dim2 = (src0->nb[3] == src0->ne[2] * src0->ne[1] * src0->nb[1]);
+    const bool src1_contig_dim2 = (src1->nb[3] == src1->ne[2] * src1->ne[1] * src1->nb[1]);
+    const bool dst_contig_dim2  = (dst->nb[3]  == dst->ne[2]  * dst->ne[1]  * dst->nb[1]);
 
     bool split_at_ne01 = false;
     if (src0->ne[2] > 1) {
@@ -6449,6 +6450,8 @@ static bool htp_kparams_solve_mm_node(
         ggml_type           max_raw_wtype      = (ggml_type) w0_eff_type;
         size_t              max_raw_bytes      = is_tiled ? htp_mm_tiled_raw_bytes_per_col_tile(tmp.inputs[0]->type, (uint32_t) act->ne[0])
                                                           : ggml_row_size(tmp.inputs[0]->type, act->ne[0]);
+        size_t              max_hvx_raw_bytes  = is_tiled ? htp_mm_hvx_tiled_raw_bytes_per_col_tile(tmp.inputs[0]->type, (uint32_t) act->ne[0])
+                                                          : max_raw_bytes;
         size_t              max_nb1            = tmp.inputs[0]->nb[1];
         int64_t             fwht_cols          = 0;
         int64_t             no_fwht_cols       = 0;
@@ -6473,11 +6476,14 @@ static bool htp_kparams_solve_mm_node(
             if (wi->ne[1] > w_for_solve->ne[1]) {
                 w_for_solve = wi;
             }
-            const size_t raw_bytes = is_tiled ? htp_mm_tiled_raw_bytes_per_col_tile(wi->type, (uint32_t) act->ne[0])
-                                              : ggml_row_size(wi->type, act->ne[0]);
-            if (raw_bytes > max_raw_bytes) {
-                max_raw_bytes = raw_bytes;
-                max_raw_wtype = (ggml_type) wi_eff_type;
+            const size_t raw_bytes     = is_tiled ? htp_mm_tiled_raw_bytes_per_col_tile(wi->type, (uint32_t) act->ne[0])
+                                                  : ggml_row_size(wi->type, act->ne[0]);
+            const size_t hvx_raw_bytes = is_tiled ? htp_mm_hvx_tiled_raw_bytes_per_col_tile(wi->type, (uint32_t) act->ne[0])
+                                                  : raw_bytes;
+            if (raw_bytes > max_raw_bytes || (raw_bytes == max_raw_bytes && hvx_raw_bytes > max_hvx_raw_bytes)) {
+                max_raw_bytes     = raw_bytes;
+                max_hvx_raw_bytes = hvx_raw_bytes;
+                max_raw_wtype     = (ggml_type) wi_eff_type;
             }
             if (wi->nb[1] > max_nb1) {
                 max_nb1 = wi->nb[1];

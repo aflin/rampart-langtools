@@ -276,6 +276,37 @@ else()
   set(LLAMA_BUILD_UI        OFF CACHE BOOL "" FORCE)
 endif()
 
+if(LT_SHARED_GGML AND NOT WIN32)
+  # A re-vendored llama.cpp must not inherit the previous one's outputs: bin/ is
+  # installed wholesale as modules/llamacpp/, so a library that changed version or
+  # name would ship beside its successor (b13258 -> b13806 left libggml-base.so.1.2.0
+  # next to .1.3.0), and a RENAMED libggml-cpu-<isa>.so would still be dlopen'd by
+  # ggml, against the new libggml-base.  So fingerprint llama.cpp's build files and
+  # empty bin/ when they change; everything in it is relinked from the (current)
+  # objects.  (Not on Windows: its bin/ also receives the separately built CUDA DLLs.)
+  set(_lt_fp "")
+  foreach(_f CMakeLists.txt src/CMakeLists.txt ggml/CMakeLists.txt ggml/src/CMakeLists.txt
+             ggml/src/ggml-cpu/CMakeLists.txt tools/server/CMakeLists.txt)
+    if(EXISTS ${EXTERN_DIR}/llama.cpp/${_f})
+      file(SHA256 ${EXTERN_DIR}/llama.cpp/${_f} _h)
+      string(APPEND _lt_fp "${_h}")
+    endif()
+  endforeach()
+  string(SHA256 _lt_fp "${_lt_fp}")
+  set(_lt_fp_file ${CMAKE_BINARY_DIR}/.lt-llamacpp-fingerprint)
+  set(_lt_fp_old "")
+  if(EXISTS ${_lt_fp_file})
+    file(READ ${_lt_fp_file} _lt_fp_old)
+  endif()
+  if(NOT _lt_fp_old STREQUAL _lt_fp)
+    if(EXISTS ${LT_GGML_LIBDIR})
+      message(STATUS "rampart-langtools: llama.cpp changed -- emptying ${LT_GGML_LIBDIR} (stale libraries)")
+      file(REMOVE_RECURSE ${LT_GGML_LIBDIR})
+    endif()
+    file(WRITE ${_lt_fp_file} "${_lt_fp}")
+  endif()
+endif()
+
 add_subdirectory(${EXTERN_DIR}/llama.cpp ${CMAKE_BINARY_DIR}/extern/llama.cpp EXCLUDE_FROM_ALL)
 
 if(LT_SHARED_GGML)

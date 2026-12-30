@@ -4,10 +4,10 @@
 
 | | |
 |---|---|
-| **Upstream tag** | `b13258` |
-| **Upstream commit** | (tag b13258; extracted via `git archive` from a local clone) |
-| **Tag date** | 2026-12-13 |
-| **ggml version** | 1.1.1 |
+| **Upstream tag** | `b13806` |
+| **Upstream commit** | `333ab2e26dcde7a169f85dade54aa1de3845265d` (extracted via `git archive` from a local clone) |
+| **Tag date** | 2026-12-29 |
+| **ggml version** | 1.3.0 (libggml*.so.1.3.0; libllama/libmtmd/libllama-common .so.1.2.0 -- sonames still `.so.1`) |
 | **Source** | https://github.com/ggml-org/llama.cpp |
 
 ### Shared llama.cpp: `LT_SHARED_GGML` (2026-12-13; single module 2026-12-14)
@@ -129,6 +129,46 @@ modules/llamacpp-cu13/  libggml-cuda.so  sm.list
     llama.cpp, then a full MSVC llama.cpp per CUDA flavor with `rampart-llamacpp_cuNN.so`)
     are gone; the installs remove their files.  `rampart-faiss_cuNN.so` +
     `langtools-faiss-cuNN.dll` are unchanged.
+
+### b13258 -> b13806 (2026-12-29): no source changes on our side
+
+548 upstream commits in 16 days; for us the cheapest upgrade so far.
+
+- **Probe clean**: `rampart-llamacpp.c`, `llama_gen_shim.cc` and `clip_shim.cpp` compile
+  against the new headers unchanged.  `llama.h` only gained two declarations; the chat
+  refactor (#35332, `common_chat_dialect`) removed `common_chat_try_specialized_template`
+  and `common_chat_params_init_fn`, neither of which the shim uses.  The deprecated
+  `llama_batch_init` / `llama_decode` / `llama_batch_free` we still call are still there.
+- **All 8 patches applied as they were** (a few at shifted offsets -- delete the `.orig`
+  files `patch` leaves).
+- **One new patch, cu11 only: `ggml-cuda-bf16-pre-sm80.patch`.**  The new
+  `ggml-cuda/mm-small-m.cu` calls `__bfloat1622float2()` directly.  On CUDA 11 that
+  intrinsic exists only when compiling for sm_80+, and cu11 also targets sm_70/75:
+  `error: identifier "__bfloat1622float2" is undefined`.  Upstream's own
+  `ggml_cuda_cast<float2>(nv_bfloat162)` in `convert.cuh` already has the arch guard;
+  the patch routes the two calls through it.  cu12/cu13 never hit this (their headers
+  define the intrinsic for every arch).  Drop the patch when upstream fixes the file.
+- **Tokenizer rewrite (#35021, 2026-12-18)**: upstream replaced `std::regex` in the BPE
+  pre-tokenizers with its own engine (`src/llama-vocab-regex.cpp`).  Token IDs were
+  compared old-vs-new with `llama-tokenize --ids` over an 891-line multilingual stress
+  corpus: **identical for 38 tokenizers** -- 19 real models (bert/WordPiece, bge-m3,
+  gemma4, qwen2, qwen35) and 19 of upstream's `models/ggml-vocab-*.gguf` fixtures
+  (llama-bpe, deepseek-llm/-coder, command-r, phi-3, gpt-2, falcon, ...).  Not covered:
+  tekken (Mistral) and gpt-4o, which later upstream fixes change on purpose.  If it ever
+  has to be backed out: revert #35021 TOGETHER WITH the five vocab commits after it
+  (#35193 #35163 #35303 #35304 #35714) -- that applies cleanly and builds; reverting
+  #35021 alone conflicts.
+- **Every llama.cpp object recompiles** (267 for a CPU variant, 401 for a CUDA one, 173
+  of them CUDA kernels); faiss / onnx / sentencepiece do not.  arm64 on the Spark: all
+  four variants in 22 minutes.  x86: build on firefly, not rdev.
+- **New: `bin/` is emptied when llama.cpp's build files change** (`extern.cmake`,
+  `.lt-llamacpp-fingerprint` in the build dir).  Without it this upgrade installed
+  `libggml-base.so.1.2.0` beside `.1.3.0` (and `libllama.so.1.1.1` beside `.1.2.0`):
+  `bin/` is installed wholesale as `modules/llamacpp/`.
+- Worth knowing from upstream: CUDA crash fix on older drivers (#35378), the
+  nvcc <= 12.6 `#pragma unroll` workaround (#36042 -- our cu11 is built with 11.8),
+  Volta FA kernel fix (#36106), MoE speedups on CUDA incl. Blackwell, Metal `mul_mm`
+  alignment and FA fixes, GGUF load hardening, TQ1_0/TQ2_0 on CUDA and Metal.
 
 ### b12826 -> b13258 (2026-12-13): stb replaced by Wuffs; one shim fix
 
@@ -444,6 +484,7 @@ extern/patches/ggml-metal-context.patch           ggml_metal_get_tensor_async
 extern/patches/ggml-metal-device.patch            ggml_metal_buffer_{set,get}_tensor  (2 hunks)
 extern/patches/ggml-metal-no-device.patch         ggml_backend_metal_reg: register no device when there is none
 extern/patches/ggml-metal-norm-fusion-order.patch revert a83d68b56: fuse NORM+MUL/ADD only with the norm as src0
+extern/patches/ggml-cuda-bf16-pre-sm80.patch      mm-small-m.cu: bf16-pair load via ggml_cuda_cast (CUDA 11 has no __bfloat1622float2 below sm_80; cu11 build)
 extern/patches/ggml-rampart-cuda-pick.patch       NEW FILE ggml-rampart-cuda-pick.h + llama-server's sibling llamacpp-cuNN/ search
 extern/patches/mtmd-model-alloc.patch             mtmd model load_tensors: NULL weight buffer
 extern/patches/mtmd-no-threadpool.patch           mtmd subcontext: no persistent CPU threadpool (fork)

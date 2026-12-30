@@ -10,6 +10,9 @@
 
 #include <cstring>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 struct ggml_backend_zendnn_context {
     int n_threads = GGML_DEFAULT_N_THREADS;
@@ -435,7 +438,7 @@ static void ggml_zendnn_compute_forward_mul_mat_id(
     int64_t total_rows = 0;
     int     n_active_experts = 0;
     // group rows by expert (preprocessing step)
-    for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+    for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
         for (int id = 0; id < n_ids; ++id) {
             const int32_t i02 = *(const int32_t *)((const char *)ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
@@ -603,6 +606,11 @@ static void ggml_backend_zendnn_free(ggml_backend_t backend) {
 
 static ggml_status ggml_backend_zendnn_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_zendnn_context * ctx = (ggml_backend_zendnn_context *)backend->context;
+
+#ifdef _OPENMP
+    // ZenDNN needs every thread it asks for, so OpenMP must not shrink the teams
+    omp_set_dynamic(0);
+#endif
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         struct ggml_tensor * node = cgraph->nodes[i];
@@ -777,6 +785,9 @@ static bool ggml_backend_zendnn_device_supports_op(ggml_backend_dev_t dev, const
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         {
+            if (op->type != GGML_TYPE_F32) { // the result is written as F32
+                return false;
+            }
             const ggml_tensor * weights = op->src[0];
             const ggml_tensor * inputs = op->src[1];
 
@@ -795,6 +806,11 @@ static bool ggml_backend_zendnn_device_supports_op(ggml_backend_dev_t dev, const
             }
 
             if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
+                return false;
+            }
+
+            // ZenDNN caches weights by address, so src0 must be a constant model weight
+            if (weights->op != GGML_OP_NONE || weights->view_src != nullptr || (weights->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_PARAM))) {
                 return false;
             }
 
@@ -843,7 +859,7 @@ static bool ggml_backend_zendnn_device_supports_op(ggml_backend_dev_t dev, const
                     return inputs->type == GGML_TYPE_F32 || inputs->type == GGML_TYPE_BF16;
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q4_0:
-                    return inputs->type == GGML_TYPE_F32;
+                    return inputs->type == GGML_TYPE_F32 && zendnnl::common::zendnnl_platform_info().get_avx512_vnni_status();
                 default:
                     return false;
             }

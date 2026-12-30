@@ -1,0 +1,20 @@
+--- a/ggml/src/ggml-cuda/mm-small-m.cu
++++ b/ggml/src/ggml-cuda/mm-small-m.cu
+@@ -238,7 +238,7 @@
+         const nv_bfloat162 * p = (const nv_bfloat162 *) &a;
+ #pragma unroll
+         for (int i = 0; i < 4; ++i) {
+-            const float2 f = __bfloat1622float2(p[i]);
++            const float2 f = ggml_cuda_cast<float2>(p[i]);   // rampart: no bf16 pair intrinsic before sm_80 on CUDA 11
+             v[2*i + 0] = f.x; v[2*i + 1] = f.y;
+         }
+     }
+@@ -267,7 +267,7 @@
+             const nv_bfloat162 * p = (const nv_bfloat162 *) &a;
+ #pragma unroll
+             for (int i = 0; i < 4; ++i) {
+-                const float2 f = __bfloat1622float2(p[i]);
++                const float2 f = ggml_cuda_cast<float2>(p[i]);   // rampart: no bf16 pair intrinsic before sm_80 on CUDA 11
+                 sum = fmaf(f.x, xv[2*i + 0], sum);
+                 sum = fmaf(f.y, xv[2*i + 1], sum);
+             }
