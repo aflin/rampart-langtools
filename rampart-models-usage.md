@@ -85,7 +85,31 @@ Everything lives under `~/.rampart/models/` (override per call with `dest`):
 
 Directory names use the catalog's lowercase alias (`embed/all-minilm-l6-v2`).
 Each downloaded onnx directory gets a `.source.json` recording the repo,
-commit revision, and file list it came from.
+commit revision, and file list it came from.  Each gguf gets one too, beside
+the file (`gen/Qwen3-4B-Q4_K_M.gguf.source.json`): the model name and quant it
+was fetched as, its repo and revision, and the files with their sizes and
+sha256.
+
+### An installed model stays installed
+
+The catalog can change what a name points at: a model may move to another
+repo (the catalog prefers unsloth's ggufs, then bartowski's), or be re-pinned
+to a revision whose files were re-uploaded.  That never makes a model you
+already have "missing".  `get("qwen3-4b:q4_k_m")` returns, in order:
+
+1. the copy its `.source.json` record says is installed under that name and
+   quant, if its files are intact;
+2. the catalog's current files, if they are on disk;
+3. a copy downloaded from a *former* source of the name (the catalog lists
+   each name's former sources; this covers downloads made before records
+   existed) -- it is adopted and given a record;
+4. otherwise, a download from the catalog's current source.
+
+To move an installed model to the catalog's current source, ask for it:
+`get(name, {update: true})`, or `--update-model` on the command line.  The new
+copy is fetched and verified before the old one is removed.  `{dest: ...}` and
+`{revision: ...}` name an exact destination or source, so records are neither
+read nor written for them.
 
 The onnx directories are exactly what `onnx.initEmbed(dir)` self-configures
 from (tokenizer, pooling, token window all discovered).
@@ -100,6 +124,7 @@ from (tokenizer, pooling, token window all discovered).
 | `dest` | category layout | exact destination file/dir, overrides everything |
 | `progress` | stdout | `false` (silent), a file handle opened with `fopen` (written via `fprintf`), or `function(info)` with `{file, got, total, mbps}` |
 | `force` | `false` | re-download even if present |
+| `update` | `false` | gguf: replace an installed copy with the catalog's *current* source for the name (see "An installed model stays installed") |
 | `token` | `$HF_TOKEN` | HuggingFace token for gated/private repos |
 | `revision` | catalog-pinned sha, else `main` | git revision to fetch |
 | `sha256` | — | (`url()` only) verify the downloaded file's digest |
@@ -131,6 +156,7 @@ rampart rampart-models.js bge-m3                 # resolve/download, print the p
 rampart rampart-models.js bge-m3 gguf q8_0       # format + quant
 rampart rampart-models.js Qwen/Qwen3-4B-GGUF:q4_k_m
 rampart rampart-models.js https://host/model.gguf
+rampart rampart-models.js qwen3-4b --update-model  # move an installed gguf to the catalog's current source
 rampart rampart-models.js --list                 # catalog by category
 rampart rampart-models.js --update               # refresh the catalog now
 ```

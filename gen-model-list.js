@@ -171,6 +171,9 @@ var OVERRIDES = {
     "qwen3-reranker-0.6b":     { gguf: "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF", onnx: null },
     "qwen3-reranker-4b":       { gguf: null, onnx: null },
     "qwen3-reranker-8b":       { gguf: null, onnx: null },
+    /* same story for the VL reranker: the only ggufs are causal-LM conversions
+     * (mradermacher), and rampart has no VL rerank path anyway */
+    "qwen3-vl-reranker-2b":    "skip",
     /* --- 2026-08 curated additions: gen models the last sweep predates,
      * gguf-only, from ungated repos.  License policy (2026-08-10, Aaron):
      * any license is acceptable as long as the files download without a
@@ -1027,7 +1030,9 @@ if (PIN_IX !== -1) {
      * in OVERRIDES when none are named) against the existing catalog --
      * for applying new OVERRIDES pins without a discovery sweep. */
     catalog = require(OUT).catalog;
-    var pins = process.argv.slice(PIN_IX + 1).filter(function (a) { return a[0] !== "-"; });
+    var pins = process.argv.slice(PIN_IX + 1).filter(function (a, i, arr) {
+        return a[0] !== "-" && arr[i - 1] !== "--former-from";
+    });
     if (!pins.length)
         pins = Object.keys(OVERRIDES).filter(function (k) {
             var ov = OVERRIDES[k];
@@ -1170,6 +1175,68 @@ if (prior) {
     printf("\n-- diff vs existing catalog --\n  added:   %s\n  removed: %s\n", added.join(", ") || "(none)", removed.join(", ") || "(none)");
     if (changed.length) printf("  changed:\n    %s\n", changed.join("\n    "));
 }
+
+/* ---------------------- former gguf sources ------------------------- *
+ * rampart-models.js keeps using a model that is already on disk (its
+ * install record), but downloads made BEFORE records existed carry none:
+ * all there is to recognise them by is the file name and size the catalog
+ * had at the time.  So when a name's gguf repo or revision changes, the
+ * files of the source it leaves are kept here as
+ *     gguf.former = [ {repo, revision, quants: {Q: {file,size} | {parts}}} ]
+ * -- only the quants whose files differ from the current source's (an
+ * identical file is found by the normal check).  Newest first, capped.
+ * History comes from the previous catalog, plus any older catalogs named
+ * with  --former-from <catalog.json>  (repeatable; e.g. `git show
+ * <rev>:rampart-models-catalog.json > old.json`). */
+var FORMER_MAX = 4;
+function qFiles(qi) {
+    return (qi.parts || [qi]).map(function (f) { return f.file.split("/").pop() + ":" + f.size; }).join("|");
+}
+function slimQuant(qi) {
+    if (qi.parts) return { size: qi.size, parts: qi.parts.map(function (f) { return { file: f.file, size: f.size }; }) };
+    return { file: qi.file, size: qi.size };
+}
+function addFormer(list, cur, src) {
+    if (!src || !src.repo || !src.quants) return;
+    var qs = {}, n = 0;
+    for (var k in src.quants) {
+        var sq = src.quants[k];
+        if (!sq || (!sq.file && !sq.parts)) continue;
+        if (cur.quants[k] && qFiles(cur.quants[k]) === qFiles(sq)) continue;   /* same file: nothing to remember */
+        qs[k] = slimQuant(sq); n++;
+    }
+    if (!n) return;
+    for (var i = 0; i < list.length; i++)
+        if (list[i].repo === src.repo && list[i].revision === (src.revision || null)) {
+            for (k in qs) if (!list[i].quants[k]) list[i].quants[k] = qs[k];
+            return;
+        }
+    list.push({ repo: src.repo, revision: src.revision || null, quants: qs });
+}
+(function () {
+    var seeds = [];
+    if (PRIOR) seeds.push(PRIOR);
+    for (var ai = 0; ai < process.argv.length - 1; ai++)
+        if (process.argv[ai] === "--former-from") {
+            try { seeds.push(JSON.parse(readFile(process.argv[ai + 1], true)).catalog); }
+            catch (e) { printf("\nABORT: cannot read --former-from %s (%s)\n", process.argv[ai + 1], e.message); process.exit(1); }
+        }
+    var nf = 0;
+    for (var name in catalog) {
+        var g = catalog[name].gguf;
+        if (!g || !g.quants) continue;
+        var list = [];
+        for (var si = 0; si < seeds.length; si++) {          /* newest catalog first */
+            var pe = seeds[si][name];
+            if (!pe || !pe.gguf) continue;
+            addFormer(list, g, pe.gguf);                     /* the source it had then */
+            (pe.gguf.former || []).forEach(function (f) { addFormer(list, g, f); });
+        }
+        if (list.length) { g.former = list.slice(0, FORMER_MAX); nf++; }
+        else delete g.former;
+    }
+    printf("\n-- former gguf sources recorded for %d models (so earlier downloads stay recognised) --\n", nf);
+})();
 
 /* refuse to clobber a good catalog with a degraded run (rate limiting,
  * network trouble): a real update never shrinks the catalog by 30%+ */
