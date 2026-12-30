@@ -158,6 +158,21 @@ modules/llamacpp-cu13/  libggml-cuda.so  sm.list
   has to be backed out: revert #35021 TOGETHER WITH the five vocab commits after it
   (#35193 #35163 #35303 #35304 #35714) -- that applies cleanly and builds; reverting
   #35021 alone conflicts.
+- **New patch, arm64 2_17 tier: `ggml-cpu-arm-variants-gcc10.patch`** -- found while
+  testing this upgrade, but NOT caused by it (b13258 fails identically).  On an arm64
+  CPU with i8mm (DGX Spark, Graviton3+, Neoverse V1/N2) the glibc-2.17 build -- gcc
+  10.2, manylinux2014 -- generated garbage with EVERY quantized gen model (Q4_0, Q8_0,
+  Q4_K, Q6_K ...): wrong tokens, different on every run at temperature 0.  Embeddings
+  and clip passed, which is why it went unnoticed; the 2_28 build (gcc 13) is correct.
+  Narrowed to the `armv8.6_1` / `armv8.6_2` variants (`-march=armv8.6-a...+i8mm`):
+  with i8mm `ggml-cpu.c` selects two-row kernels (`.nrows = 2`), and that path is wrong
+  as gcc 10 builds it.  Not the cause: flash attention, thread count, batch size, the
+  SVE kernels, `-O2`, the vectorizer, or `vmmlaq_s32` itself (1000/1000 right under
+  gcc 10).  Exact fault not found.  The patch skips both variants for gcc < 11; ggml
+  then loads `armv8.2_3` (SVE), verified correct with gcc 10: suite 57/57.
+  **Every upgrade: run the GEN tests on the 2_17 tiers too, not just 2_28.**
+  x86 2_17 (also gcc 10) passes on the haswell tier; its AVX-512 tiers are untested
+  (no such hardware here).
 - **Every llama.cpp object recompiles** (267 for a CPU variant, 401 for a CUDA one, 173
   of them CUDA kernels); faiss / onnx / sentencepiece do not.  arm64 on the Spark: all
   four variants in 22 minutes.  x86: build on firefly, not rdev.
@@ -484,6 +499,7 @@ extern/patches/ggml-metal-context.patch           ggml_metal_get_tensor_async
 extern/patches/ggml-metal-device.patch            ggml_metal_buffer_{set,get}_tensor  (2 hunks)
 extern/patches/ggml-metal-no-device.patch         ggml_backend_metal_reg: register no device when there is none
 extern/patches/ggml-metal-norm-fusion-order.patch revert a83d68b56: fuse NORM+MUL/ADD only with the norm as src0
+extern/patches/ggml-cpu-arm-variants-gcc10.patch  no MATMUL_INT8 CPU variants (armv8.6_1/_2) when gcc < 11 -- arm64 glibc-2.17 tier generated garbage
 extern/patches/ggml-cuda-bf16-pre-sm80.patch      mm-small-m.cu: bf16-pair load via ggml_cuda_cast (CUDA 11 has no __bfloat1622float2 below sm_80; cu11 build)
 extern/patches/ggml-rampart-cuda-pick.patch       NEW FILE ggml-rampart-cuda-pick.h + llama-server's sibling llamacpp-cuNN/ search
 extern/patches/mtmd-model-alloc.patch             mtmd model load_tensors: NULL weight buffer

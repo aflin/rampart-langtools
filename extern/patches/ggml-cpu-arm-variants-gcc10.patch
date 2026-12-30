@@ -1,0 +1,20 @@
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -527,8 +527,17 @@
+             ggml_add_cpu_backend_variant(armv8.2_1    DOTPROD)
+             ggml_add_cpu_backend_variant(armv8.2_2    DOTPROD FP16_VECTOR_ARITHMETIC)
+             ggml_add_cpu_backend_variant(armv8.2_3    DOTPROD FP16_VECTOR_ARITHMETIC SVE)
++            # rampart-langtools: no MATMUL_INT8 variants with gcc < 11.  Built by gcc 10.2
++            # (the manylinux2014 / glibc 2.17 oven) the two-row i8mm matmul path produces
++            # garbage for every quantized gen model (wrong, run-to-run different tokens;
++            # embeddings unaffected), at b13258 and b13806 alike; gcc 13 builds the same
++            # source correctly.  vmmlaq_s32 itself is right under gcc 10, so the fault is
++            # elsewhere in that path -- not found.  Without these variants ggml picks
++            # armv8.2_3 (SVE), which is correct with gcc 10.
++            if (NOT (CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 11))
+             ggml_add_cpu_backend_variant(armv8.6_1    DOTPROD FP16_VECTOR_ARITHMETIC SVE MATMUL_INT8)
+             ggml_add_cpu_backend_variant(armv8.6_2    DOTPROD FP16_VECTOR_ARITHMETIC SVE MATMUL_INT8 SVE2)
++            endif()
+             # rampart-langtools: only when the compiler knows SME -- gcc 13 (the manylinux
+             # 2_28 oven) rejects "-march=armv9.2-a+...+sme" and failed the whole build
+             include(CheckCCompilerFlag)
